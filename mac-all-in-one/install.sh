@@ -90,5 +90,5 @@ fi
 sleep 1.5
 open "$DEST"   # 已在运行时再打开一次 = 弹出设置窗口
 echo
-echo "✨ 装好了！已弹出设置窗口。四个应用里任意一个开着时，菜单栏右边会出现 ✨ 图标。"
-echo "   点 ✨ → 先选应用（Claude / GPT / Gemini / DeepSeek）→ 再调那个应用的动画。"
+echo "✨ 装好了！已弹出设置窗口。五个应用里任意一个开着时，菜单栏右边会出现 ✨ 图标。"
+echo "   点 ✨ → 先选应用（Claude / GPT / Antigravity / Gemini / DeepSeek）→ 再调那个应用的动画。"

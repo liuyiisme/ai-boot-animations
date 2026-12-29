@@ -1,5 +1,5 @@
 #!/bin/zsh
-# 编译并打包成 build/AIBootAnimations.app（四合一：Claude / GPT / Gemini / DeepSeek）
+# 编译并打包成 build/AIBootAnimations.app（四合一：Claude / GPT / Antigravity / Gemini / DeepSeek）
 # 四段动画直接取仓库里各自子项目的素材：claude/ codex/ antigravity/ deepseek/ 下的 assets/intro.mp4 + loop.mp4
 set -e
 cd "${0:A:h}"
@@ -17,7 +17,7 @@ rm -rf "$APP"; mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 # 同时编出 Apple 芯片和 Intel 两份，再合成一个通用程序
 TMPB=$(mktemp -d)
 for ARCH in arm64 x86_64; do
-  swiftc -O -target $ARCH-apple-macos13 -o "$TMPB/$ARCH" Sources/main.swift \
+  swiftc -O -target $ARCH-apple-macos13 -o "$TMPB/$ARCH" Sources/*.swift \
     -framework AppKit -framework AVFoundation 2> >(grep -v -E 'deprecated|^\s*(\||`|[0-9]+ \|)' >&2)
 done
 lipo -create "$TMPB/arm64" "$TMPB/x86_64" -output "$APP/Contents/MacOS/AIBootAnimations"
@@ -26,6 +26,7 @@ for k d in ${(kv)SRC}; do
   mkdir -p "$APP/Contents/Resources/$k"
   cp "$d/assets/intro.mp4" "$d/assets/loop.mp4" "$APP/Contents/Resources/$k/"
 done
+cp ../antigravity/assets/intro_moon.mov "$APP/Contents/Resources/antigravity/"
 # GPT 的番外「龙娘拔剑」：菜单里可切换
 cp ../codex/assets/intro_sword.mp4 ../codex/assets/loop_sword.mp4 "$APP/Contents/Resources/gpt/"
 cat > "$APP/Contents/Info.plist" <<PLIST

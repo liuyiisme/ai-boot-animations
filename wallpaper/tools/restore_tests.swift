@@ -334,6 +334,60 @@ func runRestoreTests() throws {
         let later = try run(menu.root, menu.records, actions: [.desktop: .apply(old)], uninstall: false)
         try check(later.error == nil && later.reloads == desktopReloads, "允许重启 Dock 的写入没有补刷待办：\(later.reloads) \(later.error ?? "")")
     }
+    test("新空间继承默认空间的桌面和屏保，首帧不同也能恢复") {
+        let date = Date(timeIntervalSince1970: 1234567890.125)
+        func item(_ list: Choices) -> Plist {
+            ["Content": ["Choices": list, "Shuffle": false], "LastSet": date]
+        }
+        let parent = ["Desktop": item(old), "Idle": item(saver)]
+        var child = ["Desktop": item(new), "Idle": item(saver)]
+        child["Desktop"]?["LastUse"] = date
+        func pair(_ node: [String: Plist]) -> Plist { ["Default": node, "Displays": [space: node]] }
+        let root: Plist = ["AllSpacesAndDisplays": Plist(), "Spaces": ["": pair(parent), space: pair(child)]]
+        var saved = Plist()
+        for suffix in ["Default", "Displays/" + space] {
+            saved["/Spaces//" + suffix + "/Desktop"] = try Store.encode(item(original))
+            saved["/Spaces//" + suffix + "/Idle"] = try Store.encode(item(userSaver))
+        }
+        let applied = try run(root, saved, actions: [.desktop: .apply(new), .idle: .migrate(saver)], uninstall: false)
+        try check(applied.error == nil && applied.records.count == 8, "未补齐 4 个位置")
+        let restored = try run(applied.root, applied.records)
+        try check(restored.error == nil && restored.records.isEmpty, "卸载恢复不完整")
+        for (path, section) in try Store.entries(restored.root) {
+            try check(Store.sameChoices(Store.choices(section)!, path.hasSuffix("/Idle") ? userSaver : original), "恢复来源不符")
+        }
+    }
+    test("仅缺继承记录时保存一次，不重载服务") {
+        let path = "/Spaces//Default/Desktop"
+        var frame = section(new), prior = section(original)
+        frame["LastSet"] = Date(timeIntervalSince1970: 90)
+        prior["LastSet"] = frame["LastSet"]
+        let node = ["Default": ["Desktop": frame]]
+        let root: Plist = ["AllSpacesAndDisplays": Plist(), "Spaces": ["":node, space:node]]
+        let r = try run(root, [path:try Store.encode(prior)], actions:[.desktop:.apply(new)], uninstall:false)
+        try check(r.error == nil && r.records.count == 2 && r.saves == 1 && r.reloads.isEmpty, "无变更时未独立持久化")
+        let again = try run(r.root, r.records, actions:[.desktop:.apply(new)], uninstall:false)
+        try check(again.error == nil && again.saves == 0, "重复写入")
+    }
+    test("拒绝时间不同、不同源、损坏或非标准的继承") {
+        let parent = "/Spaces//Default/Desktop", child = "/Spaces/" + space + "/Default/Desktop"
+        var frame = section(new), prior = section(original), other = section(manual)
+        let date = Date(timeIntervalSince1970: 100)
+        frame["LastSet"] = date; prior["LastSet"] = date; other["LastSet"] = date
+        for scenario in 0...5 {
+            var entries = [parent:frame,child:frame]
+            var records: Plist = [parent:try Store.encode(prior)]
+            switch scenario {
+            case 0: entries[child]?["LastSet"] = date.addingTimeInterval(1)
+            case 1: entries[desktop] = frame; records[desktop] = try Store.encode(other)
+            case 2: records[child] = Data()
+            case 3: entries[child]?["Content"] = ["Choices":new + manual]
+            case 4: entries[child]?["LastSet"] = nil
+            default: records[parent] = try Store.encode(new)
+            }
+            try check(Store.inheritedBackups(entries, records, kinds:[.desktop]).isEmpty, "错误继承场景 \(scenario)")
+        }
+    }
     var failures = 0
     for (name, test) in tests {
         Store.resetPendingReloads()

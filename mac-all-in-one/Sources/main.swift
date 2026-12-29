@@ -1,7 +1,7 @@
 // AI 开机动画 · Mac 四合一（Claude / GPT / Gemini / DeepSeek）—— 外置浮层小程序
-// 一个菜单栏图标同时管四个开机动画：检测 Claude、ChatGPT（含 Codex）、Antigravity、DeepSeek Harness 启动
+// 一个菜单栏图标同时管五个应用的开机动画：检测 Claude、ChatGPT（含 Codex）、Antigravity、Gemini、DeepSeek Harness 启动
 // → 盖在各自的主窗口上播放各自的开屏动画 → 进入循环帧后半透明、点击穿透，作为循环背景一直播放。
-// 不修改这四个应用的任何文件。播放部分沿用 GPT 版 codex/Sources/main.swift（含 PR #10 的降耗改动，作者 yechu12138-sudo）。
+// 不修改这五个应用的任何文件。播放部分沿用 GPT 版 codex/Sources/main.swift（含 PR #10 的降耗改动，作者 yechu12138-sudo）。
 // 四合一的想法来自 Windows 合并版（PR #11，作者 q438241zy）。
 //
 // Copyright (C) 2026 wynneceles
@@ -13,21 +13,38 @@ import CryptoKit
 import UserNotifications
 import AVFoundation
 import CoreImage
+import UniformTypeIdentifiers
+import ImageIO
 
 let showSettingsNote = Notification.Name("io.github.celestewynne0506-pixel.ai-boot-animations.show-settings")
 
-// MARK: - 四个应用各自的参数（素材、字幕、圆角……）
+// MARK: - 五个应用各自的参数（素材、字幕、圆角……）
 
 struct Profile {
-    let key: String            // 设置文件名、素材子文件夹：claude / gpt / antigravity / deepseek
+    let key: String            // 设置文件名，素材目录由 assetKey 决定
     let menuTitle: String      // 一级菜单里显示的名字
     let appName: String        // 目标应用的名字（菜单文字、日志）
     let bundleID: String
-    let legacyDir: String      // 原版单独小程序的设置文件夹（第一次运行时把设置搬过来）
+    let legacyDir: String?      // 原版单独小程序的设置文件夹（第一次运行时把设置搬过来）
     let cornerRadius: CGFloat  // 目标窗口圆角
     let defaults: Config       // 默认的开屏时间点、字幕
     /// 可选的几套动画（key, 菜单文字）；只有一套的应用为空。非默认那套的素材叫 intro_<key>.mp4 / loop_<key>.mp4
     var animations: [(key: String, title: String)] { key == "gpt" ? [("tarot", "龙娘塔罗"), ("sword", "龙娘拔剑")] : [] }
+
+    var assetKey: String { key == "gemini" ? "antigravity" : key }
+
+    // #36 的星标和光晕是主窗口顶部的两个小窗。只容许取整误差，保留普通弹窗的避让。
+    func isStarPanel(_ panel: CGRect, on main: CGRect) -> Bool {
+        guard key == "gemini", panel.intersects(main),
+              abs(panel.minY - main.minY) <= panel.height else { return false }
+        return (abs(panel.width - 92) <= 1 && abs(panel.height - 69) <= 1)
+            || (abs(panel.width - 166) <= 1 && abs(panel.height - 118) <= 1)
+    }
+
+    var moonIntro: URL? {
+        guard assetKey == "antigravity" else { return nil }
+        return Bundle.main.url(forResource: "intro_moon", withExtension: "mov", subdirectory: assetKey)
+    }
 
     static let all: [Profile] = [
         Profile(key: "claude", menuTitle: "Claude", appName: "Claude", bundleID: "com.anthropic.claudefordesktop",
@@ -40,8 +57,13 @@ struct Profile {
                 defaults: Config(fade: 11.4, showSubs: true, subs: [
                     Subtitle(text: "Every answer... is already in my hand.", start: 3.2, end: 7.2),
                     Subtitle(text: "All I lack... is your question.", start: 8.65, end: 11.6)])),
-        Profile(key: "antigravity", menuTitle: "Gemini", appName: "Antigravity", bundleID: "com.google.antigravity",
+        Profile(key: "antigravity", menuTitle: "Antigravity", appName: "Antigravity", bundleID: "com.google.antigravity",
                 legacyDir: "AntigravityBootAnimation", cornerRadius: 17,
+                defaults: Config(fade: 12.93, showSubs: false, subs: [   // 成片已经烧录了字幕，不再另画
+                    Subtitle(text: "Where twin stars align, my blades carve a new horizon.", start: 2.68, end: 6.86),
+                    Subtitle(text: "Ready to rewrite the universe?", start: 8.00, end: 10.20)])),
+        Profile(key: "gemini", menuTitle: "Gemini", appName: "Gemini", bundleID: "com.google.GeminiMacOS",
+                legacyDir: nil, cornerRadius: 17,
                 defaults: Config(fade: 12.93, showSubs: false, subs: [   // 成片已经烧录了字幕，不再另画
                     Subtitle(text: "Where twin stars align, my blades carve a new horizon.", start: 2.68, end: 6.86),
                     Subtitle(text: "Ready to rewrite the universe?", start: 8.00, end: 10.20)])),
@@ -132,8 +154,8 @@ struct Config: Codable {
         // 老设置没有这一项：跟开屏选的一样；有这一项但不是合法的字符串（数字、null 之类）：回落默认
         if c.contains(.loopAnimation) {
             loopAnimation = get(.loopAnimation, def.loopAnimation)
-            if !valid.contains(loopAnimation) { loopAnimation = def.loopAnimation }
-        } else { loopAnimation = animation }
+            if loopAnimation == "moon" || !valid.contains(loopAnimation) { loopAnimation = def.loopAnimation }
+        } else { loopAnimation = animation == "moon" ? def.loopAnimation : animation }
         swordFadeStartSeconds = get(.swordFadeStartSeconds, def.swordFadeStartSeconds)
         swordFadeDurationSeconds = get(.swordFadeDurationSeconds, def.swordFadeDurationSeconds)
         swordSubtitles = get(.swordSubtitles, def.swordSubtitles)
@@ -154,10 +176,11 @@ struct Config: Codable {
     static func load(_ p: Profile) -> Config {
         decodingDefault = p.defaults
         decodingAnimationKeys = Set(p.animations.map { $0.key } + ["tarot"])
+        if p.moonIntro != nil { decodingAnimationKeys.insert("moon") }
         let f = file(p.key)
-        if !FileManager.default.fileExists(atPath: f.path) {
+        if !FileManager.default.fileExists(atPath: f.path), let legacyDir = p.legacyDir {
             let legacy = FileManager.default.homeDirectoryForCurrentUser
-                .appendingPathComponent("Library/Application Support/\(p.legacyDir)/config.json")
+                .appendingPathComponent("Library/Application Support/\(legacyDir)/config.json")
             if let data = try? Data(contentsOf: legacy), let c = try? JSONDecoder().decode(Config.self, from: data) {
                 log("[\(p.menuTitle)] 已把原版的设置搬过来")
                 c.save(p.key); return c
@@ -170,10 +193,11 @@ struct Config: Codable {
         c.save(p.key)   // 补齐新字段
         return c
     }
-    func save(_ key: String) {
-        try? FileManager.default.createDirectory(at: Config.dir, withIntermediateDirectories: true)
+    func save(_ key: String) { try? write(key) }
+    func write(_ key: String) throws {
+        try FileManager.default.createDirectory(at: Config.dir, withIntermediateDirectories: true)
         let enc = JSONEncoder(); enc.outputFormatting = [.prettyPrinted, .sortedKeys]
-        try? enc.encode(self).write(to: Config.file(key))
+        try enc.encode(self).write(to: Config.file(key), options: .atomic)
     }
 }
 
@@ -278,7 +302,7 @@ private func isTilingDivider(_ bounds: CGRect, atEdgeOf target: CGRect, owner: p
 
 /// preferred：上次跟随的窗口号。它还在屏上就继续跟它，不因为弹出更大的同 App 窗口（选文件面板等）就换目标
 /// ignoredNumbers：动画自己的浮层窗口号（overlay、字幕窗、跳过按钮窗），只跳过它们，不跳过设置窗口等本进程其它窗口
-func findTargetWindow(pid: pid_t, overlayNumber: Int? = nil, ignoredNumbers: Set<Int> = [], preferred: Int? = nil, allowSwitch: Bool = true, exactTarget: Bool = false) -> TargetWindow? {
+func findTargetWindow(pid: pid_t, overlayNumber: Int? = nil, ignoredNumbers: Set<Int> = [], preferred: Int? = nil, allowSwitch: Bool = true, exactTarget: Bool = false, profile: Profile? = nil) -> TargetWindow? {
     guard let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements],
                                                 kCGNullWindowID) as? [[String: Any]] else { return nil }
     var best: (Int, CGRect)?
@@ -313,6 +337,7 @@ func findTargetWindow(pid: pid_t, overlayNumber: Int? = nil, ignoredNumbers: Set
               let bounds = windowBounds(w) else { continue }
         if let a = w[kCGWindowAlpha as String] as? Double, a <= 0 { continue }
         if owner == pid {
+            if profile?.isStarPanel(bounds, on: r) == true { continue }
             // 同 App 的小窗（选文件面板、sheet、对话框）排在主窗口前面且真压着它；太小的辅助窗口不算
             let overlap = bounds.intersection(r)
             // 透明度掉到 0.98 以下 = 对话框正在收回/淡出：当它已经关了，浮层马上回来，不等收回动画走完（等完再回来就会先看到一下黑底）
@@ -340,7 +365,7 @@ func findTargetWindow(pid: pid_t, overlayNumber: Int? = nil, ignoredNumbers: Set
             if bounds.contains(r), (w[kCGWindowAlpha as String] as? Double ?? 1) >= 1 { fullyCovered = true }
         }
     }
-    if allowSwitch && !exactTarget, let frontMain { return findTargetWindow(pid: pid, overlayNumber: overlayNumber, ignoredNumbers: ignoredNumbers, preferred: frontMain, allowSwitch: false) }   // 只换一次，不来回递归
+    if allowSwitch && !exactTarget, let frontMain { return findTargetWindow(pid: pid, overlayNumber: overlayNumber, ignoredNumbers: ignoredNumbers, preferred: frontMain, allowSwitch: false, profile: profile) }   // 只换一次，不来回递归
     // CG 坐标原点在主屏左上角，Cocoa 在主屏左下角
     func cocoa(_ r: CGRect) -> NSRect { NSRect(x: r.origin.x, y: primary.frame.height - r.origin.y - r.height, width: r.width, height: r.height) }
     var overlayFrame: NSRect?
@@ -357,8 +382,7 @@ func findTargetWindow(pid: pid_t, overlayNumber: Int? = nil, ignoredNumbers: Set
 
 /// 原窗口号是否仍然存在（含最小化或在别的桌面；窗口已关或进程已退时返回 false）
 func windowExists(pid: pid_t, number: Int) -> Bool {
-    guard NSRunningApplication(processIdentifier: pid) != nil,
-          let list = CGWindowListCopyWindowInfo([.excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else { return false }
+    guard let list = CGWindowListCopyWindowInfo([.excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else { return false }
     return list.contains {
         ($0[kCGWindowOwnerPID as String] as? Int32) == pid && ($0[kCGWindowNumber as String] as? Int) == number
     }
@@ -368,34 +392,34 @@ func windowExists(pid: pid_t, number: Int) -> Bool {
 
 struct Timeline { let asset: AVAsset; let loopStart: CMTime }
 
-func buildTimeline(intro: URL?, loop: URL, repeats: Int) -> Timeline {
+func buildTimeline(intro: URL?, loop: URL, repeats: Int, muteLoop: Bool = false) -> Timeline? {
     let comp = AVMutableComposition()
     let video = comp.addMutableTrack(withMediaType: .video, preferredTrackID: kCMPersistentTrackID_Invalid)!
     let audio = comp.addMutableTrack(withMediaType: .audio, preferredTrackID: kCMPersistentTrackID_Invalid)!
     var cursor = CMTime.zero
 
-    func append(_ url: URL, count: Int) {
+    func append(_ url: URL, count: Int, withAudio: Bool) -> Bool {
         let asset = AVURLAsset(url: url, options: [AVURLAssetPreferPreciseDurationAndTimingKey: true])
-        guard let sourceVideo = asset.tracks(withMediaType: .video).first else { return }
+        guard let sourceVideo = asset.tracks(withMediaType: .video).first else { return false }
         let videoRange = sourceVideo.timeRange
-        let sourceAudio = asset.tracks(withMediaType: .audio).first
-        let audioRange = sourceAudio.map {
-            let range = $0.timeRange
-            return CMTimeRange(start: range.start, duration: CMTimeMinimum(range.duration, videoRange.duration))
-        }
+        guard videoRange.duration.seconds.isFinite, videoRange.duration.seconds > 0 else { return false }
+        let sourceAudio = withAudio ? asset.tracks(withMediaType: .audio).first : nil
+        let audioRange = sourceAudio.map { CMTimeRangeGetIntersection($0.timeRange, otherRange: videoRange) }
         video.preferredTransform = sourceVideo.preferredTransform
         for _ in 0..<count {
-            try? video.insertTimeRange(videoRange, of: sourceVideo, at: cursor)
-            if let sourceAudio, let audioRange {
-                try? audio.insertTimeRange(audioRange, of: sourceAudio, at: cursor)
+            do { try video.insertTimeRange(videoRange, of: sourceVideo, at: cursor) }
+            catch { return false }
+            if let sourceAudio, let audioRange, audioRange.isValid, !audioRange.isEmpty {
+                try? audio.insertTimeRange(audioRange, of: sourceAudio, at: cursor + (audioRange.start - videoRange.start))
             }
             cursor = cursor + videoRange.duration
         }
+        return true
     }
 
-    if let intro { append(intro, count: 1) }
+    if let intro, !append(intro, count: 1, withAudio: true) { return nil }
     let loopStart = cursor
-    append(loop, count: repeats)
+    guard append(loop, count: repeats, withAudio: !muteLoop) else { return nil }
     return Timeline(asset: comp.copy() as! AVComposition, loopStart: loopStart)
 }
 
@@ -413,9 +437,15 @@ func lastFrameImage(of url: URL) -> CGImage? {
     return try? gen.copyCGImage(at: t, actualTime: nil)
 }
 
+func hasAlphaChannel(_ url: URL) -> Bool {
+    url.pathExtension.lowercased() == "mov" &&
+        AVURLAsset(url: url).tracks(withMediaType: .video).first?.hasMediaCharacteristic(.containsAlphaChannel) == true
+}
+
 // MARK: - 视图
 
 final class PlayerView: NSView {
+    let backgroundLayer = CALayer()
     var playerLayer = AVPlayerLayer()   // 换循环样式叠化完会换成新视频的画面层
     init(frame: NSRect, radius: CGFloat) {
         super.init(frame: frame)
@@ -424,10 +454,14 @@ final class PlayerView: NSView {
         layer!.backgroundColor = NSColor.black.cgColor
         layer!.cornerRadius = radius      // 跟目标窗口圆角对齐（Claude 10pt，其他三个 macOS 26 上实测约 17pt）
         layer!.masksToBounds = true
+        backgroundLayer.frame = bounds
+        backgroundLayer.autoresizingMask = [.layerWidthSizable, .layerHeightSizable]
+        backgroundLayer.allowsGroupOpacity = true
+        layer!.addSublayer(backgroundLayer)
         playerLayer.videoGravity = .resizeAspectFill
-        playerLayer.frame = bounds
+        playerLayer.frame = backgroundLayer.bounds
         playerLayer.autoresizingMask = [.layerWidthSizable, .layerHeightSizable]
-        layer!.addSublayer(playerLayer)
+        backgroundLayer.addSublayer(playerLayer)
     }
     required init?(coder: NSCoder) { fatalError() }
 }
@@ -520,6 +554,8 @@ final class Show {
     enum Phase { case intro, revealed, ending, done }
 
     let pid: pid_t
+    let profile: Profile?
+    private let targetApp: NSRunningApplication?
     var config: Config
     let withIntro: Bool
     let onDone: (Show) -> Void
@@ -570,6 +606,21 @@ final class Show {
     private(set) var paused = false   // 菜单「暂停循环背景」：画面停在当前这一帧，背景照样盖着
     // 静态背景：开屏放完后盖一张开屏最后一帧的静态图，播放器整个停掉（换成空的，不再解码）
     let introURL: URL
+    let alphaIntro: Bool
+    var introPlayer: AVPlayer?
+    var introLayer: AVPlayerLayer?
+    var introItem: AVPlayerItem?
+    var introTimeObserver: Any?
+    var introSubObserver: Any?
+    var introReadyObs: NSKeyValueObservation?
+    var introStatusObs: NSKeyValueObservation?
+    var introEndObserver: NSObjectProtocol?
+    var alphaBackgroundVisible = false
+    private var audioPlayer: AVPlayer { introPlayer ?? player }
+    let customIntro: Bool
+    var stillURL: URL?
+    var mediaUsed: Set<URL> = []
+    private var imageGeneration = 0
     let stillLayer = CALayer()
     var stillImage: CGImage?
     var stillTried = false, stillLoading = false
@@ -594,8 +645,15 @@ final class Show {
     var timelineLoopURL: URL?        // 静态背景期间记下、还没真正显示出来的循环样式
 
     init(pid: pid_t, target: TargetWindow, initiallyOnScreen: Bool = true, config: Config, withIntro: Bool,
-         timeline: Timeline, introURL: URL, cornerRadius: CGFloat, onDone: @escaping (Show) -> Void) {
-        self.pid = pid; self.config = config; self.withIntro = withIntro; self.onDone = onDone
+         timeline: Timeline, introURL: URL, customIntro: Bool = false, stillURL: URL? = nil,
+         cornerRadius: CGFloat, profile: Profile? = nil, startPaused: Bool = false, onDone: @escaping (Show) -> Void) {
+        alphaIntro = withIntro && hasAlphaChannel(introURL)
+        self.customIntro = customIntro; self.stillURL = stillURL
+        if customIntro { mediaUsed.insert(introURL) }
+        if let stillURL { mediaUsed.insert(stillURL) }
+        self.pid = pid; self.profile = profile; self.config = config; self.withIntro = withIntro; self.onDone = onDone
+        targetApp = NSRunningApplication(processIdentifier: pid)
+        paused = startPaused && !withIntro && !config.staticBackground
         self.timeline = timeline; self.introURL = introURL
         lastTarget = target.number   // 从一开始就粘住这个窗口
         item = AVPlayerItem(asset: timeline.asset)
@@ -623,53 +681,117 @@ final class Show {
         readyObs = playerView.playerLayer.observe(\.isReadyForDisplay) { [weak self] l, _ in
             if l.isReadyForDisplay {
                 DispatchQueue.main.async {
-                    log("第一帧出画面，用时 \(Int(Date().timeIntervalSince(shownAt) * 1000))ms")
                     guard let self, self.phase != .done, !self.waitingToStart else { return }
+                    log(self.alphaIntro
+                        ? "底层循环背景首帧就绪，用时 \(Int(Date().timeIntervalSince(shownAt) * 1000))ms"
+                        : "第一帧出画面，用时 \(Int(Date().timeIntervalSince(shownAt) * 1000))ms")
+                    if self.paused && !self.isStatic { self.player.pause() }
                     if self.pendingFadeIn && !self.holdingForStill {
-                        if self.paused { self.player.pause() }
                         self.startFadeIn()
                     }
                 }
             }
         }
-        observeStatus(of: item)
-        player.replaceCurrentItem(with: item)
         player.actionAtItemEnd = .none
 
-        observeEnd(of: item)
-
-        if withIntro {
+        if alphaIntro {
             overlay.ignoresMouseEvents = false   // 开屏阶段拦住点击
-            let fadeAt = CMTimeMinimum(CMTime(seconds: config.activeFadeStart, preferredTimescale: 600), timeline.loopStart)
-            timeObserver = player.addBoundaryTimeObserver(forTimes: [NSValue(time: fadeAt)], queue: .main) { [weak self] in
+            playerView.layer?.backgroundColor = NSColor.clear.cgColor
+            setBackgroundOpacity(0)
+            player.volume = 0
+            if config.loopBackground && !config.staticBackground && timeline.loopStart == .zero {
+                observeStatus(of: item)
+                observeEnd(of: item)
+                player.replaceCurrentItem(with: item)
+            }
+            let introAsset = AVURLAsset(url: introURL, options: [AVURLAssetPreferPreciseDurationAndTimingKey: true])
+            let ip = AVPlayer()
+            ip.automaticallyWaitsToMinimizeStalling = false
+            ip.actionAtItemEnd = .none
+            let ii = AVPlayerItem(asset: introAsset)
+            let il = AVPlayerLayer(player: ip)
+            il.videoGravity = .resizeAspectFill
+            il.isOpaque = false
+            il.frame = playerView.bounds
+            il.autoresizingMask = [.layerWidthSizable, .layerHeightSizable]
+            playerView.layer!.insertSublayer(il, above: playerView.backgroundLayer)
+            introPlayer = ip; introItem = ii; introLayer = il
+            introStatusObs = ii.observe(\.status, options: [.new]) { [weak self] it, _ in
+                guard it.status == .failed else { return }
+                DispatchQueue.main.async {
+                    guard let self, self.phase != .done, self.introPlayer?.currentItem === it else { return }
+                    log("透明开屏加载失败：\(it.error?.localizedDescription ?? "未知错误")")
+                    if self.phase == .intro { self.teardown() }
+                }
+            }
+            introReadyObs = il.observe(\.isReadyForDisplay, options: [.initial, .new]) { [weak self] l, _ in
+                guard l.isReadyForDisplay else { return }
+                DispatchQueue.main.async {
+                    guard let self, self.phase != .done else { return }
+                    self.introReadyObs?.invalidate(); self.introReadyObs = nil
+                    log("第一帧出画面，用时 \(Int(Date().timeIntervalSince(shownAt) * 1000))ms")
+                    guard !self.waitingToStart else { return }
+                    self.prepareAlphaBackground()
+                }
+            }
+            introEndObserver = NotificationCenter.default.addObserver(
+                forName: .AVPlayerItemDidPlayToEndTime, object: ii, queue: .main) { [weak self] _ in
+                self?.finishAlphaIntro()
+            }
+            ip.replaceCurrentItem(with: ii)
+            let introSeconds = introAsset.tracks(withMediaType: .video).first?.timeRange.duration.seconds ?? introAsset.duration.seconds
+            let fadeStart = max(0.01, introSeconds - 0.5)
+            let fadeAt = CMTime(seconds: fadeStart, preferredTimescale: 600)
+            introTimeObserver = ip.addBoundaryTimeObserver(forTimes: [NSValue(time: fadeAt)], queue: .main) { [weak self] in
                 self?.reveal()
             }
-            if config.showSubtitles && !config.activeSubtitles.isEmpty {
-                subObserver = player.addPeriodicTimeObserver(forInterval: CMTime(value: 1, timescale: 30), queue: .main) { [weak self] t in
+            if !customIntro && config.showSubtitles && !config.activeSubtitles.isEmpty {
+                introSubObserver = ip.addPeriodicTimeObserver(forInterval: CMTime(value: 1, timescale: 30), queue: .main) { [weak self] t in
                     self?.updateSubtitle(at: t.seconds)
                 }
             }
-            // 开屏音轨放完（成片结束、进入循环文件）时，音量换成循环背景音量
-            volObserver = player.addBoundaryTimeObserver(forTimes: [NSValue(time: timeline.loopStart)], queue: .main) { [weak self] in
-                guard let self, self.phase == .revealed, !self.inLoopAudio else { return }
-                self.hideSubtitles()
-                self.inLoopAudio = true
-                self.rampVolume(to: 0, over: 1.5)   // 循环段只是风声，静音
-            }
-            // 开屏放完的那一刻：开着静态背景就在这里盖上最后一帧、停掉播放器（正好接在开屏片尾，不会跳）
-            introDoneObserver = player.addBoundaryTimeObserver(forTimes: [NSValue(time: timeline.loopStart)], queue: .main) { [weak self] in
-                guard let self, !self.introDone else { return }
-                self.introDone = true
-                self.updateStatic(fade: 0)
-            }
+            log(config.loopBackground
+                ? "透明开屏：底层背景随光带同步透出"
+                : "透明开屏：按视频逐帧蒙版透出目标窗口")
         } else {
-            phase = .revealed
-            introDone = true
-            inLoopAudio = true
-            overlay.ignoresMouseEvents = true
-            playerView.layer?.backgroundColor = NSColor.clear.cgColor
-            overlay.alphaValue = 0
-            player.volume = 0
+            observeStatus(of: item)
+            player.replaceCurrentItem(with: item)
+            observeEnd(of: item)
+
+            if withIntro {
+                overlay.ignoresMouseEvents = false   // 开屏阶段拦住点击
+                let fadeStart = customIntro ? max(0.1, timeline.loopStart.seconds - 0.8) : config.activeFadeStart
+                let fadeAt = CMTimeMinimum(CMTime(seconds: fadeStart, preferredTimescale: 600), timeline.loopStart)
+                timeObserver = player.addBoundaryTimeObserver(forTimes: [NSValue(time: fadeAt)], queue: .main) { [weak self] in
+                    self?.reveal()
+                }
+                if !customIntro && config.showSubtitles && !config.activeSubtitles.isEmpty {
+                    subObserver = player.addPeriodicTimeObserver(forInterval: CMTime(value: 1, timescale: 30), queue: .main) { [weak self] t in
+                        self?.updateSubtitle(at: t.seconds)
+                    }
+                }
+                // 开屏音轨放完（成片结束、进入循环文件）时，音量换成循环背景音量
+                volObserver = player.addBoundaryTimeObserver(forTimes: [NSValue(time: timeline.loopStart)], queue: .main) { [weak self] in
+                    guard let self, self.phase == .revealed, !self.inLoopAudio else { return }
+                    self.hideSubtitles()
+                    self.inLoopAudio = true
+                    self.rampVolume(to: 0, over: 1.5)   // 循环段只是风声，静音
+                }
+                // 开屏放完的那一刻：开着静态背景就在这里盖上最后一帧、停掉播放器（正好接在开屏片尾，不会跳）
+                introDoneObserver = player.addBoundaryTimeObserver(forTimes: [NSValue(time: timeline.loopStart)], queue: .main) { [weak self] in
+                    guard let self, !self.introDone else { return }
+                    self.introDone = true
+                    self.updateStatic(fade: 0)
+                }
+            } else {
+                phase = .revealed
+                introDone = true
+                inLoopAudio = true
+                overlay.ignoresMouseEvents = true
+                playerView.layer?.backgroundColor = NSColor.clear.cgColor
+                overlay.alphaValue = 0
+                player.volume = 0
+            }
         }
 
         let initialInterval: TimeInterval
@@ -784,15 +906,18 @@ final class Show {
         if withIntro {
             overlay.addChildWindow(subWin, ordered: .above)    // 字幕单独一层，不跟着背景变半透明
             overlay.addChildWindow(skipWin, ordered: .above)   // 「跳过」只用来跳过开屏；循环背景在菜单栏关
-            player.volume = Float(config.introVolume)
+            audioPlayer.volume = Float(config.introVolume)
         }
         let initialInterval = applyOrdering(for: target) ?? 0.1
         if config.staticBackground { loadStill() }   // 趁开屏还在放先把最后一帧取好
-        if !withIntro && config.staticBackground {
+        if alphaIntro {
+            introPlayer?.play()
+            if introLayer?.isReadyForDisplay == true { prepareAlphaBackground() }
+        } else if !withIntro && config.staticBackground {
             holdingForStill = true   // 直接开背景：不放循环，等最后一帧就绪再淡入
             pendingFadeIn = true
             scheduleFadeInFallback()
-        } else {
+        } else if !paused || !playerView.playerLayer.isReadyForDisplay {
             player.play()
         }
         log(withIntro ? "开始播放开屏动画，目标窗口 \(target.number) \(target.cocoaFrame)"
@@ -821,7 +946,7 @@ final class Show {
         if waitingToStart {
             guard let t = findTargetWindow(pid: pid, overlayNumber: overlay.windowNumber,
                                            ignoredNumbers: delegate.overlayWindowNumbers.union(ownWindowNumbers),
-                                           preferred: lastTarget, allowSwitch: false, exactTarget: true) else {
+                                           preferred: lastTarget, allowSwitch: false, exactTarget: true, profile: profile) else {
                 if !windowExists(pid: pid, number: lastTarget) {
                     log("等待启动期间目标窗口 \(lastTarget) 已消失，取消这次开屏")
                     teardown()
@@ -832,7 +957,7 @@ final class Show {
         }
         guard let t = findTargetWindow(pid: pid, overlayNumber: overlay.windowNumber,
                                        ignoredNumbers: delegate.overlayWindowNumbers.union(ownWindowNumbers),
-                                       preferred: lastTarget >= 0 ? lastTarget : nil) else {
+                                       preferred: lastTarget >= 0 ? lastTarget : nil, profile: profile) else {
             // 刚才正跟着桌面滑，或浮层不在当前桌面 = 用户切到别的桌面了：浮层留在 ChatGPT 那个桌面上，切回来时跟着桌面一起滑进来，不用等。
             // 滑走的那一刻 isOnActiveSpace 可能还没更新，不能单靠它
             // 已经回到浮层所在的桌面、看得到浮层，却还是找不到目标窗口 = 窗口在别的桌面时被关掉了，照下面藏起来
@@ -847,7 +972,11 @@ final class Show {
                 sysAnim = true; stableSince = Date()   // 再出现时多半是从 Dock 还原的动画，等停稳再露面
                 hiddenForDialog = false; lastDialogKey = ""; dialogOrderTries = 0; dialogOrderPendingAt = nil   // 目标真正离屏隐藏：对话框状态清掉，回来时重新判断
             }
-            if NSRunningApplication(processIdentifier: pid) == nil { finish(fast: true) }
+            // 唤醒时窗口和应用列表都可能暂时为空。只在确认原进程退出后才结束播放。
+            if targetApp?.isTerminated == true || (kill(pid, 0) == -1 && errno == ESRCH) {
+                log("目标应用进程已退出，结束窗口跟随")
+                finish(fast: true)
+            }
             return 0.1   // 最小化期间查窗口列表很便宜，0.1 秒一查，还原时背景能马上回来
         }
         let now = ProcessInfo.processInfo.systemUptime
@@ -979,6 +1108,82 @@ final class Show {
         return nil
     }
 
+    private func setBackgroundOpacity(_ opacity: Float) {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        playerView.backgroundLayer.opacity = opacity
+        CATransaction.commit()
+    }
+
+    private func ensureAlphaLoopPlaying() {
+        guard timeline.loopStart == .zero else { return }
+        if player.currentItem == nil {
+            observeStatus(of: item)
+            observeEnd(of: item)
+            player.replaceCurrentItem(with: item)
+        }
+        player.volume = 0
+        if !paused { player.play() }
+    }
+
+    /// 透明开屏首帧盖住全屏后，提前把底层背景按 residualAlpha 启动在开屏层下面，
+    /// 扫光揭幕时透明左侧就会立刻显现那一部分的动态或静态背景。
+    private func prepareAlphaBackground(force: Bool = false) {
+        guard alphaIntro, phase != .ending && phase != .done, !waitingToStart else { return }
+        guard force || introDone || introLayer?.isReadyForDisplay == true else { return }
+        guard config.loopBackground else {
+            alphaBackgroundVisible = false
+            setBackgroundOpacity(0)
+            if !isStatic { player.pause() }
+            return
+        }
+        alphaBackgroundVisible = true
+        setBackgroundOpacity(Float(config.residualAlpha))
+        if config.staticBackground {
+            if let img = stillImage {
+                if !isStatic { enterStatic(img, fade: 0, stopAfter: 0) }
+            } else if stillTried {
+                ensureAlphaLoopPlaying()
+            } else {
+                loadStill()
+            }
+        } else if isStatic {
+            leaveStatic()
+        } else {
+            ensureAlphaLoopPlaying()
+        }
+    }
+
+    private func teardownAlphaIntro() {
+        introReadyObs?.invalidate(); introReadyObs = nil
+        introStatusObs?.invalidate(); introStatusObs = nil
+        if let o = introEndObserver { NotificationCenter.default.removeObserver(o); introEndObserver = nil }
+        if let ip = introPlayer {
+            if let o = introTimeObserver { ip.removeTimeObserver(o); introTimeObserver = nil }
+            if let o = introSubObserver { ip.removeTimeObserver(o); introSubObserver = nil }
+            ip.pause()
+            ip.replaceCurrentItem(with: nil)
+        }
+        introTimeObserver = nil; introSubObserver = nil
+        introLayer?.removeFromSuperlayer()
+        introLayer?.player = nil
+        introLayer = nil
+        introPlayer = nil
+        introItem = nil
+    }
+
+    private func finishAlphaIntro() {
+        guard alphaIntro, phase != .ending && phase != .done, !introDone else { return }
+        if phase == .intro { reveal() }
+        introDone = true
+        inLoopAudio = true
+        hideSubtitles()
+        teardownAlphaIntro()
+        guard config.loopBackground else { teardown(); return }
+        prepareAlphaBackground(force: true)
+        updateStatic(fade: 0)
+    }
+
     /// 点「跳过」：跳过开屏。开着循环背景就直接跳到循环段并透出界面，否则整个关掉
     func skipIntro() {
         guard phase == .intro, !waitingToStart else { return }
@@ -986,15 +1191,37 @@ final class Show {
         guard config.loopBackground else { finish(fast: true); return }
         hideSubtitles()
         introDone = true
+        if alphaIntro {
+            inLoopAudio = true
+            if let o = introTimeObserver, let ip = introPlayer { ip.removeTimeObserver(o); introTimeObserver = nil }
+            if let o = introEndObserver { NotificationCenter.default.removeObserver(o); introEndObserver = nil }
+            prepareAlphaBackground(force: true)
+            if let layer = introLayer {
+                CATransaction.begin()
+                CATransaction.setAnimationDuration(0.9)
+                CATransaction.setAnimationTimingFunction(CAMediaTimingFunction(name: .easeInEaseOut))
+                CATransaction.setCompletionBlock { [weak self] in
+                    guard let self, self.introLayer === layer else { return }
+                    self.teardownAlphaIntro()
+                }
+                layer.opacity = 0
+                CATransaction.commit()
+            } else {
+                teardownAlphaIntro()
+            }
+            rampVolume(to: 0, over: 0.9)
+            reveal(quick: true)
+            return
+        }
         if config.staticBackground, let img = stillImage {
             // 静态背景：不跳到循环段了。最后一帧垫在下面，当前画面截图盖在上面淡出；开屏音效淡完再停播放器
             let snap = CALayer()
             if let cur = currentFrameImage() {
                 snap.contents = cur
                 snap.contentsGravity = .resizeAspectFill
-                snap.frame = playerView.bounds
+                snap.frame = playerView.backgroundLayer.bounds
                 snap.autoresizingMask = [.layerWidthSizable, .layerHeightSizable]
-                playerView.layer!.addSublayer(snap)
+                playerView.backgroundLayer.addSublayer(snap)
             }
             enterStatic(img, fade: 0, stopAfter: 0.9)
             CATransaction.begin()
@@ -1013,9 +1240,9 @@ final class Show {
         if let img = currentFrameImage() {
             snap.contents = img
             snap.contentsGravity = .resizeAspectFill
-            snap.frame = playerView.bounds
+            snap.frame = playerView.backgroundLayer.bounds
             snap.autoresizingMask = [.layerWidthSizable, .layerHeightSizable]
-            playerView.layer!.addSublayer(snap)
+            playerView.backgroundLayer.addSublayer(snap)
         }
         player.seek(to: timeline.loopStart, toleranceBefore: .zero, toleranceAfter: .zero) { _ in
             DispatchQueue.main.async {
@@ -1068,6 +1295,7 @@ final class Show {
 
     func hideSubtitles() {
         if let o = subObserver { player.removeTimeObserver(o); subObserver = nil }
+        if let o = introSubObserver, let ip = introPlayer { ip.removeTimeObserver(o); introSubObserver = nil }
         NSAnimationContext.runAnimationGroup { ctx in
             ctx.duration = 0.4
             subView.label.animator().alphaValue = 0
@@ -1080,15 +1308,28 @@ final class Show {
         overlay.ignoresMouseEvents = true   // 透出后点击直接落到 ChatGPT 上
         playerView.layer?.backgroundColor = NSColor.clear.cgColor   // 万一视频层某帧没画出来，露出的是 ChatGPT 而不是黑块
         overlay.removeChildWindow(skipWin); skipWin.orderOut(nil)   // 进入循环背景后不再显示「跳过」
+        if alphaIntro {
+            if !quick {
+                // 视频自带预乘透明度，底层背景已在 backgroundLayer 按 residualAlpha 运行。
+                // 窗口保持不透明度 1，光带右侧维持实心开屏，左侧随透明区域同步透出背景与桌面。
+                hideSubtitles()
+                prepareAlphaBackground(force: true)
+                log(config.loopBackground ? "按光带揭幕，底层背景同步透出，保留原声至片尾" : "按光带揭幕，保留原声至片尾")
+            } else {
+                updateStatic(fade: 0.5)
+            }
+            return
+        }
         // 拔剑版跟着剑光淡出：先慢后快（ease-in 三次曲线），不是匀速
-        let swordEase = config.isSword && !quick ? CAMediaTimingFunction(controlPoints: 0.55, 0.055, 0.675, 0.19) : nil
+        let swordEase = !customIntro && config.isSword && !quick ? CAMediaTimingFunction(controlPoints: 0.55, 0.055, 0.675, 0.19) : nil
+        let fadeDuration = customIntro ? 0.8 : config.activeFadeDuration
         if !config.loopBackground {
             log("进入循环帧，循环背景已关，淡出")
-            finish(fast: false, duration: config.isSword && !quick ? config.activeFadeDuration : nil, timing: swordEase); return
+            finish(fast: false, duration: (customIntro || config.isSword) && !quick ? fadeDuration : nil, timing: swordEase); return
         }
         log("进入循环帧，透出界面")
         NSAnimationContext.runAnimationGroup { ctx in
-            ctx.duration = quick ? 0.9 : config.activeFadeDuration
+            ctx.duration = quick ? 0.9 : fadeDuration
             if let swordEase { ctx.timingFunction = swordEase }
             overlay.animator().alphaValue = config.residualAlpha
         }
@@ -1105,6 +1346,7 @@ final class Show {
         endObserver = NotificationCenter.default.addObserver(
             forName: .AVPlayerItemDidPlayToEndTime, object: it, queue: .main) { [weak self] _ in
             guard let self, self.phase != .done, !self.paused, !self.isStatic else { return }
+            if self.alphaIntro && self.introDone && !self.config.loopBackground { self.teardown(); return }
             log("时间线放到头，跳回循环开头继续")
             self.player.seek(to: self.timeline.loopStart, toleranceBefore: .zero, toleranceAfter: .zero)
             self.player.play()
@@ -1115,7 +1357,24 @@ final class Show {
 
     /// 菜单里换了循环样式：正在放循环背景就马上换。新视频叠在旧视频上面 0.5 秒淡入，盖满后撤掉旧的（同 AI Wallpaper 换动画的叠化）。
     /// 开屏还没放完、背景还没淡入时先记下，进了循环段再换；静态背景盖着时直接换（看不见视频，关掉静态背景后放的就是新样式）
+    func changeBackground(video: URL, image: URL?, key: String, config next: Config, repeats: Int) {
+        if image != stillURL {
+            imageGeneration += 1
+            stillLoading = false; stillTried = false; stillImage = nil
+            stillURL = image
+        }
+        if let image {
+            mediaUsed.insert(image)
+            apply(next)
+        } else {
+            // 静态图盖着时先换好时间线，再揭开静态图。
+            switchLoop(to: video, key: key, repeats: repeats)
+            if config.staticBackground != next.staticBackground { apply(next) }
+        }
+    }
+
     func switchLoop(to url: URL, key: String, repeats: Int) {
+        mediaUsed.insert(url)
         config.loopAnimation = key
         loopRepeats = repeats
         guard phase != .ending && phase != .done else { return }
@@ -1132,7 +1391,8 @@ final class Show {
             // 静态图盖着（或正在淡入）：只记下新样式的时间线，当前画面和开屏音效照旧，关掉静态背景时 leaveStatic 按它重建。
             // 等它真的出了画面（unveilStill）才算换成，失败了菜单里再点同一个样式还能重试
             cancelSwap(fade: 0.2)
-            timeline = buildTimeline(intro: nil, loop: url, repeats: loopRepeats)
+            guard let next = buildTimeline(intro: nil, loop: url, repeats: loopRepeats) else { return }
+            timeline = next
             timelineLoopURL = url
             log("静态背景盖着，循环样式记成 \(url.lastPathComponent)，关掉静态背景后生效（时间线 \(Int(Date().timeIntervalSince(t0) * 1000))ms）")
             return
@@ -1141,7 +1401,7 @@ final class Show {
             cancelSwap(fade: 0.2); return
         }
         if url == swapURL && !swapStale { return }   // 正在叠化成这个；等了 3 秒还没出画面的话允许重来
-        let tl = buildTimeline(intro: nil, loop: url, repeats: loopRepeats)
+        guard let tl = buildTimeline(intro: nil, loop: url, repeats: loopRepeats) else { return }
         let ms = Int(Date().timeIntervalSince(t0) * 1000)
         cancelSwap(fade: 0.2)   // 上一次叠化还没盖满：让它快速淡掉，旧画面继续垫底
         let np = AVPlayer()
@@ -1164,10 +1424,10 @@ final class Show {
         let layer = AVPlayerLayer(player: np)
         layer.videoGravity = .resizeAspectFill
         CATransaction.begin(); CATransaction.setDisableActions(true)
-        layer.frame = playerView.bounds
+        layer.frame = playerView.backgroundLayer.bounds
         layer.autoresizingMask = [.layerWidthSizable, .layerHeightSizable]
         layer.opacity = 0
-        playerView.layer!.insertSublayer(layer, above: playerView.playerLayer)
+        playerView.backgroundLayer.insertSublayer(layer, above: playerView.playerLayer)
         CATransaction.commit()
         swapPlayer = np; swapLayer = layer; swapURL = url; swapFading = false; swapStale = false
         np.play()
@@ -1261,8 +1521,9 @@ final class Show {
         itemStatusObs = it.observe(\.status, options: [.new]) { [weak self] it, _ in
             guard it.status == .failed else { return }
             DispatchQueue.main.async {
-                guard let self, self.phase != .done else { return }
+                guard let self, self.phase != .done, self.player.currentItem === it else { return }
                 log("播放器加载失败：\(it.error?.localizedDescription ?? "未知错误")")
+                if self.phase == .intro && !self.alphaIntro { self.teardown(); return }
                 if self.pendingFadeIn && !self.holdingForStill && !self.isStatic && !self.waitingToStart {
                     self.fadeInFallbackTimer?.invalidate(); self.fadeInFallbackTimer = nil
                     self.teardown()
@@ -1275,19 +1536,28 @@ final class Show {
     func loadStill() {
         guard !stillTried, !stillLoading else { return }
         stillLoading = true
-        let url = introURL, t0 = Date()
+        // 透明开屏的末帧为全透明。原版静帧取自双剑视频。
+        let fallback = Bundle.main.url(forResource:"intro",withExtension:"mp4",subdirectory:"antigravity")
+        let url = alphaIntro && profile?.assetKey == "antigravity" ? (fallback ?? introURL) : introURL
+        let imageURL = stillURL, t0 = Date(), generation = imageGeneration
         DispatchQueue.global(qos: .userInitiated).async {
-            let img = lastFrameImage(of: url)
+            let img = imageURL.flatMap(ImportSource.image) ?? lastFrameImage(of: url)
             DispatchQueue.main.async { [weak self] in
-                guard let self, self.phase != .done else { return }
+                guard let self, self.phase != .done, self.imageGeneration == generation else { return }
                 self.stillImage = img; self.stillTried = true; self.stillLoading = false
                 log(img == nil ? "取不到开屏最后一帧，静态背景用不了，照常放循环"
-                               : "开屏最后一帧准备好（\(img!.width)×\(img!.height)，\(Int(Date().timeIntervalSince(t0) * 1000))ms）")
+                               : "静态背景准备好（\(img!.width)×\(img!.height)，\(Int(Date().timeIntervalSince(t0) * 1000))ms）")
+                if self.isStatic, self.config.staticBackground, let img {
+                    self.enterStatic(img, fade: 0, stopAfter: 0)
+                }
                 let wasHolding = self.holdingForStill
                 if wasHolding && (img == nil || !self.config.staticBackground) {
                     self.releaseHoldingForStill()
                 }
-                self.updateStatic(fade: wasHolding ? 0 : 0.5)
+                if self.alphaIntro && self.alphaBackgroundVisible && self.config.loopBackground && self.config.staticBackground && img == nil {
+                    self.ensureAlphaLoopPlaying()
+                }
+                self.updateStatic(fade: (wasHolding || (self.alphaIntro && !self.introDone)) ? 0 : 0.5)
             }
         }
     }
@@ -1353,15 +1623,16 @@ final class Show {
         if !config.staticBackground && holdingForStill {
             releaseHoldingForStill()
         }
-        guard phase == .revealed else { return }
+        let canPrepareBehindAlpha = alphaIntro && alphaBackgroundVisible && config.loopBackground
+        guard phase == .revealed || canPrepareBehindAlpha else { return }
         if config.staticBackground {
             guard !isStatic else { return }
             // 开屏尾巴还在放：等它放完自然定格。被「暂停」停在半路的话等不到放完，直接定格到最后一帧
-            guard introDone || paused else { return }
+            guard introDone || paused || canPrepareBehindAlpha else { return }
             guard let img = stillImage else { loadStill(); return }
-            if !introDone { introDone = true; hideSubtitles() }
+            if !introDone && !canPrepareBehindAlpha { introDone = true; hideSubtitles() }
             holdingForStill = false
-            let f = pendingFadeIn ? 0 : fade
+            let f = (pendingFadeIn || (alphaIntro && !introDone)) ? 0 : fade
             enterStatic(img, fade: f, stopAfter: f)
             if pendingFadeIn { startFadeIn() }
         } else if isStatic {
@@ -1382,9 +1653,9 @@ final class Show {
         CATransaction.begin(); CATransaction.setDisableActions(true)
         stillLayer.contents = img
         stillLayer.contentsGravity = .resizeAspectFill   // 跟视频层一样铺满裁切
-        stillLayer.frame = playerView.bounds
+        stillLayer.frame = playerView.backgroundLayer.bounds
         stillLayer.autoresizingMask = [.layerWidthSizable, .layerHeightSizable]
-        if stillLayer.superlayer == nil { playerView.layer!.insertSublayer(stillLayer, above: playerView.playerLayer) }
+        if stillLayer.superlayer == nil { playerView.backgroundLayer.insertSublayer(stillLayer, above: playerView.playerLayer) }
         stillLayer.opacity = fade > 0 ? cur : 1
         CATransaction.commit()
         if fade > 0 {
@@ -1395,7 +1666,7 @@ final class Show {
         }
         let stop = { [weak self] in
             guard let self, self.isStatic, self.staticToken == token, self.phase != .done else { return }
-            self.rampTimer?.invalidate()
+            if !self.alphaIntro || self.introDone { self.rampTimer?.invalidate() }
             self.player.pause()
             self.player.replaceCurrentItem(with: nil)   // 不只是暂停：播放项目整个拿掉，解码器释放
             self.itemStatusObs?.invalidate(); self.itemStatusObs = nil
@@ -1410,8 +1681,12 @@ final class Show {
         staticToken += 1
         let token = staticToken
         log("静态背景关掉，恢复循环背景")
-        rampTimer?.invalidate()
-        inLoopAudio = true; player.volume = 0   // 循环段静音（从开屏尾巴直接跳过来时也一样）
+        if !alphaIntro || introDone {
+            rampTimer?.invalidate()
+            inLoopAudio = true
+        }
+        player.volume = 0   // 循环段静音（从开屏尾巴直接跳过来时也一样）
+        if alphaIntro && timeline.loopStart != .zero { return }
         if player.currentItem == nil || player.currentItem?.asset !== timeline.asset {
             // 播放器已停，或盖静态图期间换过循环样式：按当前时间线重建
             if timeline.loopStart == .zero { dropIntroObservers() }   // 只有循环段的新时间线，开屏时间监听全都对不上
@@ -1480,19 +1755,33 @@ final class Show {
         var c = c; c.animation = config.animation; c.loopAnimation = config.loopAnimation
         config = c
         guard phase != .ending && phase != .done, !waitingToStart else { return }
-        if phase == .revealed && !pendingFadeIn { overlay.alphaValue = c.residualAlpha }
+        if alphaIntro {
+            if !c.loopBackground {
+                alphaBackgroundVisible = false
+                setBackgroundOpacity(0)
+                if !isStatic { player.pause() }
+            } else if alphaBackgroundVisible || introDone {
+                setBackgroundOpacity(Float(c.residualAlpha))
+                if !c.staticBackground && !isStatic { ensureAlphaLoopPlaying() }
+            } else if introLayer?.isReadyForDisplay == true {
+                prepareAlphaBackground()
+            }
+        } else if phase == .revealed && !pendingFadeIn {
+            overlay.alphaValue = c.residualAlpha
+        }
         rampTimer?.invalidate()
-        player.volume = inLoopAudio ? 0 : Float(c.introVolume)
-        updateStatic(fade: 0.5)   // 菜单里开关静态背景时马上切换（滑块拖动时这里什么都不做）
+        audioPlayer.volume = inLoopAudio ? 0 : Float(c.introVolume)
+        updateStatic(fade: (alphaIntro && !introDone) ? 0 : 0.5)   // 菜单里开关静态背景时马上切换（滑块拖动时这里什么都不做）
     }
 
     func rampVolume(to target: Float, over seconds: Double, then: (() -> Void)? = nil) {
         rampTimer?.invalidate()
-        let start = player.volume, t0 = Date()
+        let active = audioPlayer
+        let start = active.volume, t0 = Date()
         rampTimer = Timer.scheduledTimer(withTimeInterval: 1.0 / 30, repeats: true) { [weak self] timer in
             guard let self else { timer.invalidate(); return }
             let k = min(1, Date().timeIntervalSince(t0) / max(seconds, 0.01))
-            self.player.volume = start + (target - start) * Float(k)
+            self.audioPlayer.volume = start + (target - start) * Float(k)
             if k >= 1 { timer.invalidate(); then?() }
         }
     }
@@ -1524,12 +1813,13 @@ final class Show {
         readyObs?.invalidate(); readyObs = nil
         itemStatusObs?.invalidate(); itemStatusObs = nil
         if let mouseMonitor { NSEvent.removeMonitor(mouseMonitor) }
-        if let o = timeObserver { player.removeTimeObserver(o) }
-        if let o = volObserver { player.removeTimeObserver(o) }
-        if let o = introDoneObserver { player.removeTimeObserver(o) }
+        teardownAlphaIntro()
+        if let o = timeObserver { player.removeTimeObserver(o); timeObserver = nil }
+        if let o = volObserver { player.removeTimeObserver(o); volObserver = nil }
+        if let o = introDoneObserver { player.removeTimeObserver(o); introDoneObserver = nil }
         stillLayer.removeFromSuperlayer(); stillLayer.contents = nil; stillImage = nil   // 放掉最后一帧那张图
-        if let o = subObserver { player.removeTimeObserver(o) }
-        if let o = endObserver { NotificationCenter.default.removeObserver(o) }
+        if let o = subObserver { player.removeTimeObserver(o); subObserver = nil }
+        if let o = endObserver { NotificationCenter.default.removeObserver(o); endObserver = nil }
         let workspace = NSWorkspace.shared.notificationCenter
         workspaceObservers.forEach { workspace.removeObserver($0) }
         cancelSwap()
@@ -1645,34 +1935,36 @@ final class SettingsWindow: NSWindowController {
     }
     func refresh() {
         guard let c = current else { return }
-        animPicker.removeAllItems()
-        animPicker.addItems(withTitles: c.p.animations.map { "开屏：" + $0.title })
-        animPicker.selectItem(at: c.p.animations.firstIndex { $0.key == c.config.animation } ?? 0)
-        animPicker.isHidden = c.p.animations.isEmpty
-        loopAnimPicker.removeAllItems()
-        loopAnimPicker.addItems(withTitles: c.p.animations.map { "循环：" + $0.title })
-        loopAnimPicker.selectItem(at: c.p.animations.firstIndex { $0.key == c.config.loopAnimation } ?? 0)
-        loopAnimPicker.isHidden = c.p.animations.isEmpty
+        for (picker, isLoop) in [(animPicker, false), (loopAnimPicker, true)] {
+            let options = c.options(loop: isLoop)
+            picker.removeAllItems()
+            for option in options {
+                picker.addItem(withTitle: (isLoop ? "循环：" : "开屏：") + option.title)
+                picker.lastItem?.representedObject = option.key
+            }
+            picker.selectItem(at: options.firstIndex { $0.key == c.activeKey(loop: isLoop) } ?? 0)
+            picker.isHidden = options.count <= 1
+        }
+        still.isEnabled = c.selected(true)?.image != true
+        still.title = still.isEnabled ? "背景停在开屏最后一帧（不放循环，省电）" : "使用已选的静态图片"
         intro.title = "打开 \(c.p.appName) 时播放开屏动画"
         intro.state = c.config.playIntro ? .on : .off
         loop.state = c.config.loopBackground ? .on : .off
-        still.state = c.config.staticBackground ? .on : .off
+        still.state = c.playbackConfig.staticBackground ? .on : .off
         rows[0].slider.doubleValue = c.config.residualAlpha
         rows[1].slider.doubleValue = c.config.introVolume
         rows.forEach { $0.refreshLabel() }
     }
     @objc func picked() { refresh() }
     @objc func pickedAnimation() {
-        guard let c = current, animPicker.indexOfSelectedItem >= 0, animPicker.indexOfSelectedItem < c.p.animations.count else { return }
-        c.chooseAnimation(c.p.animations[animPicker.indexOfSelectedItem].key, loop: false)
+        if let key = animPicker.selectedItem?.representedObject as? String { current?.chooseAnimation(key, loop: false) }
     }
     @objc func pickedLoopAnimation() {
-        guard let c = current, loopAnimPicker.indexOfSelectedItem >= 0, loopAnimPicker.indexOfSelectedItem < c.p.animations.count else { return }
-        c.chooseAnimation(c.p.animations[loopAnimPicker.indexOfSelectedItem].key, loop: true)
+        if let key = loopAnimPicker.selectedItem?.representedObject as? String { current?.chooseAnimation(key, loop: true) }
     }
     @objc func toggled() {
         current?.update { $0.playIntro = intro.state == .on; $0.loopBackground = loop.state == .on
-                          $0.staticBackground = still.state == .on }
+                          if still.isEnabled { $0.staticBackground = still.state == .on } }
         current?.refreshMenu()
     }
     @objc func previewIntro() { current?.previewIntro() }
@@ -1682,12 +1974,42 @@ final class SettingsWindow: NSWindowController {
 
 // MARK: - 一个应用的控制器：它自己的设置、正在放的那一场、二级菜单
 
+/// 只记录目标应用本次运行中应该保留的背景。常驻程序重启后也不能把手动关掉的背景重新打开。
+struct LoopSession {
+    private let defaults = UserDefaults.standard
+    let key: String
+
+    // 直接启动可执行文件时 AppKit 可能没有 launchDate。进程启动时间还能防止 PID 复用。
+    private func started(_ app: NSRunningApplication) -> Date? {
+        var info = proc_bsdinfo()
+        let size = Int32(MemoryLayout<proc_bsdinfo>.size)
+        guard proc_pidinfo(app.processIdentifier, PROC_PIDTBSDINFO, 0, &info, size) == size else {
+            return app.launchDate
+        }
+        return Date(timeIntervalSince1970: Double(info.pbi_start_tvsec) + Double(info.pbi_start_tvusec) / 1_000_000)
+    }
+
+    func clear() { defaults.removeObject(forKey: key) }
+    func remember(_ app: NSRunningApplication, paused: Bool = false) {
+        guard let date = started(app) else { clear(); return }
+        defaults.set(["pid": Int(app.processIdentifier), "launch": date, "paused": paused], forKey: key)
+    }
+    func pauseState(for app: NSRunningApplication) -> Bool? {
+        guard !app.isTerminated, let date = started(app),
+              let saved = defaults.dictionary(forKey: key),
+              saved["pid"] as? Int == Int(app.processIdentifier),
+              saved["launch"] as? Date == date else { return nil }
+        return saved["paused"] as? Bool
+    }
+}
+
 final class Controller: NSObject {
     let p: Profile
     weak var app: AppDelegate?
     var config: Config
     var show: Show?
     var waiting: Timer?
+    let session: LoopSession
     let submenu = NSMenu()
     var introItem: NSMenuItem?
     var loopItem: NSMenuItem?
@@ -1703,6 +2025,7 @@ final class Controller: NSObject {
     var introVolRow: SliderRow!
 
     init(_ p: Profile, app: AppDelegate) {
+        session = LoopSession(key: "activeLoop." + p.key)
         self.p = p; self.app = app
         config = Config.load(p)
         super.init()
@@ -1716,26 +2039,71 @@ final class Controller: NSObject {
     }
     // 选了非默认那套动画时用 intro_<key>.mp4 / loop_<key>.mp4；包里没有就退回默认那套
     func animURL(_ base: String, sword: Bool) -> URL {
-        if sword, let u = Bundle.main.url(forResource: base + "_sword", withExtension: "mp4", subdirectory: p.key) { return u }
-        return Bundle.main.url(forResource: base, withExtension: "mp4", subdirectory: p.key)!
+        if sword, let u = Bundle.main.url(forResource: base + "_sword", withExtension: "mp4", subdirectory: p.assetKey) { return u }
+        return Bundle.main.url(forResource: base, withExtension: "mp4", subdirectory: p.assetKey)!
     }
-    var introURL: URL { animURL("intro", sword: config.isSword) }
-    var loopURL: URL { animURL("loop", sword: config.isSwordLoop) }
+    func selected(_ loop: Bool) -> LibraryItem? { app?.library.current(p.key, loop: loop) }
+    var introURL: URL {
+        if let item = selected(false) { return item.url }
+        if config.animation == "moon", let moon = p.moonIntro { return moon }
+        return animURL("intro", sword: config.isSword)
+    }
+    var loopURL: URL {
+        if let item = selected(true), !item.image { return item.url }
+        return animURL("loop", sword: config.isSwordLoop)
+    }
+    var playbackConfig: Config {
+        var c = config
+        if selected(true)?.image == true { c.staticBackground = true }
+        return c
+    }
+    var originalTitle: String { p.assetKey == "antigravity" ? "双剑" : "原版" }
+    // 旧素材库可能已经有与内置动画同名的视频。
+    private func displayTitle(_ item: LibraryItem, loop: Bool) -> String {
+        let duplicate = item.title == originalTitle || (!loop && p.moonIntro != nil && item.title == "月下舞剑")
+        return duplicate ? item.title + "（导入）" : item.title
+    }
+    func options(loop: Bool) -> [(key: String, title: String)] {
+        var list = p.animations
+        if list.isEmpty { list.append(("tarot", originalTitle)) }
+        let moon = !loop && p.moonIntro != nil
+        if moon { list.append(("moon", "月下舞剑")) }
+        for item in app?.library.choices(loop: loop) ?? [] {
+            let title = displayTitle(item, loop: loop)
+            list.append((item.id.uuidString, title))
+        }
+        return list
+    }
+    func activeKey(loop: Bool) -> String {
+        selected(loop)?.id.uuidString ?? (loop ? config.loopAnimation : config.animation)
+    }
+    func syncBackground() {
+        guard let show else { return }
+        let item = selected(true)
+        if playbackConfig.staticBackground, config.loopBackground,
+           let target = NSRunningApplication(processIdentifier: show.pid) {
+            session.remember(target)
+        }
+        show.changeBackground(video: loopURL, image: item?.image == true ? item?.url : nil,
+                              key: activeKey(loop: true), config: playbackConfig, repeats: loopRepeats)
+    }
     func log(_ msg: String) { globalLog("[\(p.menuTitle)] \(msg)") }
 
     /// 二级菜单：就是原来单独版的那一整套
     func buildSubmenu() {
         let m = submenu
+        m.removeAllItems()
+        animItems.removeAll()
+        introToggle = nil; loopToggle = nil
         m.autoenablesItems = false   // 「暂停」在没开背景时要变灰，由 refreshMenu 自己定
         let h1 = NSMenuItem(title: "打开 \(p.appName) 时", action: nil, keyEquivalent: ""); h1.isEnabled = false
         m.addItem(h1)
-        if p.animations.isEmpty {
-            introItem = item("播放开屏动画", #selector(toggleIntro))
-            loopItem = item("保留循环背景", #selector(toggleLoop))
-        } else {
+        if options(loop: false).count > 1 {
             (introItem, introToggle) = choiceItem("播放开屏动画", #selector(toggleIntro), part: "intro")
+        } else { introItem = item("播放开屏动画", #selector(toggleIntro)) }
+        if options(loop: true).count > 1 {
             (loopItem, loopToggle) = choiceItem("保留循环背景", #selector(toggleLoop), part: "loop")
-        }
+        } else { loopItem = item("保留循环背景", #selector(toggleLoop)) }
         staticItem = item("背景停在开屏最后一帧", #selector(toggleStatic))
         m.addItem(.separator())
         alphaRow = SliderRow(title: "背景不透明度", value: config.residualAlpha, max: 0.8)
@@ -1763,7 +2131,7 @@ final class Controller: NSObject {
         let sub = NSMenu()
         let t = NSMenuItem(title: title, action: toggle, keyEquivalent: ""); t.target = self; sub.addItem(t)
         sub.addItem(.separator())
-        for a in p.animations {
+        for a in options(loop: part == "loop") {
             let i = NSMenuItem(title: a.title, action: #selector(pickAnimation(_:)), keyEquivalent: "")
             i.target = self; i.representedObject = part + ":" + a.key; sub.addItem(i); animItems.append(i)
         }
@@ -1780,18 +2148,27 @@ final class Controller: NSObject {
         app?.settings?.refresh()
         introItem?.state = config.playIntro ? .on : .off
         loopItem?.state = config.loopBackground ? .on : .off
-        if !p.animations.isEmpty {
-            func short(_ k: String) -> String { String((p.animations.first { $0.key == k }?.title ?? k).dropFirst(2)) }
-            introItem?.title = "播放开屏动画：" + short(config.animation)
-            loopItem?.title = "保留循环背景：" + short(config.loopAnimation)
-            introToggle?.state = config.playIntro ? .on : .off
-            loopToggle?.state = config.loopBackground ? .on : .off
-            for i in animItems {
-                let r = i.representedObject as? String ?? ""
-                i.state = r == "intro:" + config.animation || r == "loop:" + config.loopAnimation ? .on : .off
+        introToggle?.state = config.playIntro ? .on : .off
+        loopToggle?.state = config.loopBackground ? .on : .off
+        func short(_ loop: Bool) -> String {
+            if let item = selected(loop) {
+                let title = displayTitle(item, loop: loop)
+                return String(title.prefix(18)) + (title.count > 18 ? "…" : "")
             }
+            if !loop && config.animation == "moon" && p.moonIntro != nil { return "月下舞剑" }
+            guard let a = p.animations.first(where: { $0.key == activeKey(loop: loop) }) else { return originalTitle }
+            return String(a.title.dropFirst(2))
         }
-        staticItem.state = config.staticBackground ? .on : .off
+        if introToggle != nil { introItem?.title = "播放开屏动画：" + short(false) }
+        if loopToggle != nil { loopItem?.title = "保留循环背景：" + short(true) }
+        let opening = "intro:" + activeKey(loop: false), background = "loop:" + activeKey(loop: true)
+        for i in animItems {
+            let r = i.representedObject as? String
+            i.state = r == opening || r == background ? .on : .off
+        }
+        staticItem.isEnabled = selected(true)?.image != true
+        staticItem.title = staticItem.isEnabled ? "背景停在开屏最后一帧" : "使用已选的静态图片"
+        staticItem.state = playbackConfig.staticBackground ? .on : .off
         let s = show.flatMap { $0.phase == .intro || $0.phase == .revealed ? $0 : nil }
         loopNowItem.title = s == nil ? "开启循环背景" : (s!.phase == .intro ? "关掉开屏动画" : "关掉循环背景")
         loopNowItem.isEnabled = s != nil || targetRunning
@@ -1802,62 +2179,111 @@ final class Controller: NSObject {
     }
 
     func update(_ change: (inout Config) -> Void) {
-        change(&config); config.save(p.key); show?.apply(config)
+        let oldLoop = config.loopBackground, oldStatic = config.staticBackground
+        change(&config); config.save(p.key); show?.apply(playbackConfig)
+        guard oldLoop != config.loopBackground || oldStatic != config.staticBackground else { return }
+        if !config.loopBackground { session.clear() }
+        else if let s = show, s.phase == .intro || s.phase == .revealed,
+                let app = NSRunningApplication(processIdentifier: s.pid) {
+            session.remember(app, paused: s.paused && !playbackConfig.staticBackground)
+        }
     }
 
     /// 换动画：开屏的：正在放的那一场照旧放完，下次开场才换；循环的：正在放的循环背景马上叠化换成新样式（0.5 秒）
     func chooseAnimation(_ key: String, loop: Bool) {
-        // 循环样式点了当前这个、但画面还不是它（上次新素材加载失败）：再试一次
-        if loop, key == config.loopAnimation, let s = show, s.playingLoopURL != loopURL {
-            s.switchLoop(to: loopURL, key: key, repeats: loopRepeats); return
+        guard let app, options(loop: loop).contains(where: { $0.key == key }) else { refreshMenu(); return }
+        let id = UUID(uuidString: key)
+        var next = config
+        if id == nil {
+            if loop { next.loopAnimation = key } else { next.animation = key }
         }
-        guard key != (loop ? config.loopAnimation : config.animation) else { return }
-        // 不走 apply：不打断正在放的这一场的淡入淡出、音量渐变；循环样式单独交给 switchLoop 叠化
-        if loop { config.loopAnimation = key } else { config.animation = key }
-        config.save(p.key)
-        if loop { show?.switchLoop(to: loopURL, key: key, repeats: loopRepeats) }
-        refreshMenu(); log("\(loop ? "循环" : "开屏")动画 → \(key)")
+        if loop && (selected(true)?.image == true || id != nil) { next.staticBackground = false }
+        do {
+            try next.write(p.key)
+            do { try app.library.select(id, for: p.key, loop: loop) }
+            catch { try config.write(p.key); throw error }
+            config = next
+            if loop { syncBackground() }
+        } catch { NSAlert(error: error).runModal() }
+        refreshMenu()
     }
     @objc func toggleIntro() { update { $0.playIntro.toggle() }; refreshMenu(); log("开屏动画 → \(config.playIntro)") }
     @objc func toggleStatic() { update { $0.staticBackground.toggle() }; refreshMenu(); log("静态背景 → \(config.staticBackground)") }
     @objc func toggleLoop() { update { $0.loopBackground.toggle() }; refreshMenu(); log("循环背景 → \(config.loopBackground)") }
     @objc func previewIntro() { cancelWaiting(); show?.teardown(); _ = startOnCurrentWindow(withIntro: true, exitWhenDone: false) }
     @objc func previewLoop() { cancelWaiting(); show?.teardown(); _ = startOnCurrentWindow(withIntro: false, exitWhenDone: false) }
-    @objc func stopShow() { cancelWaiting(); show?.finish(fast: true) }
+    @objc func stopShow() { session.clear(); cancelWaiting(); show?.finish(fast: true) }
     /// 手动开始/关掉动画时，取消「等主窗口出现」：否则等到窗口后会再建一场，盖掉手动开的那场（旧的没走 teardown，定时器和监听都漏掉）
     func cancelWaiting() { waiting?.invalidate(); waiting = nil }
     @objc func toggleLoopNow() {
-        if let s = show, s.phase == .intro || s.phase == .revealed { s.finish(fast: true) } else { previewLoop() }
+        if let s = show, s.phase == .intro || s.phase == .revealed { stopShow() } else { previewLoop() }
     }
-    @objc func togglePause() { guard let s = show else { return }; s.setPaused(!s.paused) }
+    @objc func togglePause() {
+        guard let s = show, s.phase == .revealed, !s.isStatic, !s.waitingToStart else { return }
+        s.setPaused(!s.paused)
+        if config.loopBackground, let app = NSRunningApplication(processIdentifier: s.pid) {
+            session.remember(app, paused: s.paused)
+        }
+    }
     @objc func openSettingsHere() { app?.openSettings(); app?.settings?.select(self) }
 
     @discardableResult
     func startOnCurrentWindow(withIntro: Bool, exitWhenDone: Bool) -> Bool {
         guard show == nil,
               let a = NSRunningApplication.runningApplications(withBundleIdentifier: p.bundleID).first,
-              let t = findTargetWindow(pid: a.processIdentifier, ignoredNumbers: app?.overlayWindowNumbers ?? []) else { return false }
+              let t = findTargetWindow(pid: a.processIdentifier, ignoredNumbers: app?.overlayWindowNumbers ?? [], profile: p) else { return false }
+        if !exitWhenDone {
+            cancelWaiting()
+            if playbackConfig.loopBackground { session.remember(a) } else { session.clear() }
+        }
         start(pid: a.processIdentifier, target: t, withIntro: withIntro, exitWhenDone: exitWhenDone)
         return true
+    }
+
+    func reconnect(_ activated: NSRunningApplication? = nil) {
+        guard show == nil, waiting == nil, playbackConfig.loopBackground,
+              let a = activated ?? NSRunningApplication.runningApplications(withBundleIdentifier: p.bundleID).first,
+              a.bundleIdentifier == p.bundleID, session.pauseState(for: a) != nil else { return }
+        log("准备接回本次运行的背景")
+        waitForWindow(a, withIntro: false, restoring: true)
     }
 
     func launched(_ a: NSRunningApplication) {
         config = Config.load(p)
         log("检测到 \(p.appName) 启动 pid=\(a.processIdentifier)，开屏=\(config.playIntro) 循环背景=\(config.loopBackground)")
-        guard config.playIntro || config.loopBackground else { return }
+        cancelWaiting()
         show?.teardown()
-        let withIntro = config.playIntro
-        // 等主窗口出现，最多 30 秒
+        if playbackConfig.loopBackground { session.remember(a) } else { session.clear() }
+        guard config.playIntro || playbackConfig.loopBackground else { return }
+        waitForWindow(a, withIntro: config.playIntro)
+    }
+
+    private func waitForWindow(_ a: NSRunningApplication, withIntro: Bool, restoring: Bool = false) {
         let pid = a.processIdentifier, deadline = Date().addingTimeInterval(30)
         waiting?.invalidate()
+        // Gemini 冷启动时主窗会放大入场。等相邻两次采样稳定再开播，避免首帧出现后立即隐退。
+        var firstSeen: TimeInterval?
+        var previous: TargetWindow?
         let t = Timer(timeInterval: 0.1, repeats: true) { [weak self] timer in
             guard let self else { timer.invalidate(); return }
-            if self.show != nil { timer.invalidate(); self.waiting = nil; return }   // 已经有一场在放（手动开的），不再重复建
-            if let t = findTargetWindow(pid: pid, ignoredNumbers: self.app?.overlayWindowNumbers ?? []) {
+            let paused = restoring ? self.session.pauseState(for: a) : false
+            if self.show != nil || a.isTerminated || paused == nil {
+                timer.invalidate(); self.waiting = nil; return
+            }
+            if let t = findTargetWindow(pid: pid, ignoredNumbers: self.app?.overlayWindowNumbers ?? [], profile: self.p) {
+                if self.p.key == "gemini" && !restoring {
+                    let now = ProcessInfo.processInfo.systemUptime
+                    let elapsed = now - (firstSeen ?? now)
+                    if firstSeen == nil { firstSeen = now }
+                    let stable = previous?.number == t.number && previous?.cocoaFrame == t.cocoaFrame
+                    previous = t
+                    // 拖动或连续缩放时也不能无限推迟。
+                    if elapsed < 0.5 && (elapsed < 0.15 || !stable) { return }
+                }
                 timer.invalidate()
                 self.waiting = nil
-                self.start(pid: pid, target: t, withIntro: withIntro, exitWhenDone: false)
-            } else if Date() > deadline || a.isTerminated {
+                self.start(pid: pid, target: t, withIntro: withIntro, exitWhenDone: false, startPaused: paused == true)
+            } else if Date() > deadline {
                 timer.invalidate()
                 self.waiting = nil
                 self.log("等不到 \(self.p.appName) 主窗口，放弃这次")
@@ -1867,9 +2293,10 @@ final class Controller: NSObject {
         waiting = t
     }
 
-    func terminated() {
+    func terminated(_ a: NSRunningApplication) {
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in
-            guard let self, !self.targetRunning else { return }
+            guard let self, !self.targetRunning, a.isTerminated else { return }
+            self.session.clear()
             self.waiting?.invalidate()
             self.waiting = nil
             self.show?.teardown()
@@ -1883,24 +2310,63 @@ final class Controller: NSObject {
         return min(1000, max(1, testRepeats ?? 1000))
     }
 
-    func start(pid: pid_t, target: TargetWindow, withIntro: Bool, exitWhenDone: Bool) {
+    func start(pid: pid_t, target: TargetWindow, withIntro: Bool, exitWhenDone: Bool, startPaused: Bool = false) {
         let t0 = Date()
         let args = CommandLine.arguments
-        let timeline = buildTimeline(intro: withIntro ? introURL : nil, loop: loopURL, repeats: loopRepeats)
-        let fresh = findTargetWindow(pid: pid, ignoredNumbers: app?.overlayWindowNumbers ?? [], preferred: target.number, allowSwitch: false, exactTarget: true)
+        var opening = introURL, background = loopURL
+        // 月下舞剑自带字幕和透明揭幕，沿用透明导入片的播放路径。
+        var importedIntro = selected(false) != nil || opening == p.moonIntro
+        // 透明开屏单独用 introLayer 盖在 backgroundLayer 上面，这里只拼纯循环时间线，
+        // 扫光揭幕时左侧透明区域就能立刻透出底下同步播着的循环背景。
+        let alpha = withIntro && hasAlphaChannel(opening)
+        var result: Timeline?
+        if alpha {
+            result = buildTimeline(intro: nil, loop: background, repeats: loopRepeats, muteLoop: true)
+            if result == nil && !playbackConfig.loopBackground {
+                let asset = AVURLAsset(url: opening)
+                result = Timeline(asset: asset, loopStart: asset.duration)
+            }
+        } else {
+            result = buildTimeline(intro: withIntro ? opening : nil, loop: background, repeats: loopRepeats,
+                                   muteLoop: selected(true) != nil)
+        }
+        if result == nil && (importedIntro || selected(true) != nil) {
+            if alpha && selected(true) != nil {
+                log("自定义背景视频无法读取，本次改用内置循环背景")
+                background = animURL("loop", sword: config.isSwordLoop)
+                result = buildTimeline(intro: nil, loop: background, repeats: loopRepeats, muteLoop: true)
+            }
+            if result == nil {
+                log("自定义视频无法组合，本次使用内置视频")
+                opening = animURL("intro", sword: config.isSword)
+                background = animURL("loop", sword: config.isSwordLoop)
+                importedIntro = false
+                result = buildTimeline(intro: withIntro ? opening : nil, loop: background, repeats: loopRepeats)
+            }
+        }
+        guard let timeline = result else {
+            log("无法读取视频，取消本次播放")
+            if exitWhenDone { DispatchQueue.main.async { exit(1) } }
+            return
+        }
+        let fresh = findTargetWindow(pid: pid, ignoredNumbers: app?.overlayWindowNumbers ?? [], preferred: target.number, allowSwitch: false, exactTarget: true, profile: p)
         if fresh == nil && !windowExists(pid: pid, number: target.number) {
             log("构建时间线期间目标窗口 \(target.number) 已消失，取消这次开屏")
             if exitWhenDone { DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { exit(0) } }
             return
         }
         let initialTarget = fresh ?? target
-        let s = Show(pid: pid, target: initialTarget, initiallyOnScreen: fresh != nil, config: config, withIntro: withIntro, timeline: timeline,
-                     introURL: introURL, cornerRadius: p.cornerRadius) { [weak self] finished in
-            if self?.show === finished { self?.show = nil }
+        let s = Show(pid: pid, target: initialTarget, initiallyOnScreen: fresh != nil, config: playbackConfig, withIntro: withIntro, timeline: timeline,
+                     introURL: opening, customIntro: importedIntro, stillURL: selected(true)?.image == true ? selected(true)?.url : nil,
+                     cornerRadius: p.cornerRadius, profile: p, startPaused: startPaused) { [weak self] finished in
+            if self?.show === finished {
+                self?.show = nil
+            }
+            self?.app?.collectMedia()
             if self?.app?.statusItem != nil { self?.refreshMenu(); self?.app?.syncIcon() }
             if exitWhenDone { DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { exit(0) } }
         }
-        s.playingLoopURL = loopURL; s.loopRepeats = loopRepeats
+        s.playingLoopURL = background; s.mediaUsed.insert(background); s.loopRepeats = loopRepeats
         show = s
         if let i = args.firstIndex(of: "--test-skip"), i + 1 < args.count, let sec = Double(args[i + 1]) {
             DispatchQueue.main.asyncAfter(deadline: .now() + sec) { [weak s] in s?.skipIntro() }   // 测试用：N 秒后模拟点「跳过」
@@ -2394,6 +2860,27 @@ final class UpdateNotifier: NSObject, UNUserNotificationCenterDelegate {
 // MARK: - App：一个菜单栏图标（Claude 的 ✨），一级菜单选应用，二级菜单是那个应用的设置
 
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
+    let library = MediaLibrary()
+    lazy var imports = ImportMenu(self)
+    var activeMedia: Set<URL> { controllers.reduce(into: Set<URL>()) { $0.formUnion($1.show?.mediaUsed ?? []) } }
+    func collectMedia() {
+        do { try library.collect(playing: activeMedia) } catch { log("无法清理已删除的素材副本") }
+    }
+    func changeLibrary(_ change: () throws -> Void) throws {
+        let prior = controllers.map { $0.selected(true)?.id }
+        defer {
+            for (c, before) in zip(controllers, prior) {
+                if c.selected(true)?.id != before {
+                    if c.selected(true) != nil && c.config.staticBackground {
+                        c.config.staticBackground = false; c.config.save(c.p.key)
+                    }
+                    c.syncBackground()
+                }
+                c.buildSubmenu(); c.refreshMenu()
+            }
+        }
+        try change()
+    }
     var controllers: [Controller] = []
     var statusItem: NSStatusItem!
     var settings: SettingsWindow?
@@ -2409,13 +2896,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     var versionItem: NSMenuItem!
     var statusIcon: NSImage?
     let notifier = UpdateNotifier()
-    /// 四个应用各有自己的设置文件，这个是整个小程序共用的，放在 UserDefaults
+    /// 五个应用各有自己的设置文件，这个是整个小程序共用的，放在 UserDefaults
     var autoCheckUpdates: Bool {
         get { UserDefaults.standard.bool(forKey: Updater.autoCheckKey) }
         set { UserDefaults.standard.set(newValue, forKey: Updater.autoCheckKey) }
     }
 
-    /// 菜单栏图标只在四个应用里至少有一个开着（或正在放动画）时出现
+    /// 菜单栏图标只在五个应用里至少有一个开着（或正在放动画）时出现
     func syncIcon() {
         let v = controllers.contains { $0.targetRunning || $0.show != nil }
         guard let si = statusItem, si.isVisible != v else { return }
@@ -2437,7 +2924,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         UserDefaults.standard.register(defaults: [Updater.autoCheckKey: true])
         controllers = Profile.all.map { Controller($0, app: self) }
         let args = CommandLine.arguments
-        // 测试用：--preview / --loop-only 配 --profile claude|gpt|antigravity|deepseek，对着已经开着的窗口放一场就退出
+        // 测试用：--preview / --loop-only 配 --profile claude|gpt|antigravity|gemini|deepseek，对着已经开着的窗口放一场就退出
         if args.contains("--preview") || args.contains("--loop-only") {
             let key = args.firstIndex(of: "--profile").flatMap { i in i + 1 < args.count ? args[i + 1] : nil } ?? "claude"
             guard let c = controllers.first(where: { $0.p.key == key }),
@@ -2462,10 +2949,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let ws = NSWorkspace.shared.notificationCenter
         ws.addObserver(self, selector: #selector(appLaunched(_:)), name: NSWorkspace.didLaunchApplicationNotification, object: nil)
         ws.addObserver(self, selector: #selector(appTerminated(_:)), name: NSWorkspace.didTerminateApplicationNotification, object: nil)
+        for name in [NSWorkspace.didActivateApplicationNotification, NSWorkspace.didWakeNotification,
+                     NSWorkspace.screensDidWakeNotification, NSWorkspace.activeSpaceDidChangeNotification] {
+            ws.addObserver(self, selector: #selector(reconnect(_:)), name: name, object: nil)
+        }
         syncIcon()
         log("常驻启动，版本 \(Updater.installedVersionString ?? "未知")，自动检查更新=\(autoCheckUpdates)：" + controllers.map { "\($0.p.menuTitle) 开屏=\($0.config.playIntro) 背景=\($0.config.loopBackground) 静态=\($0.config.staticBackground)" }.joined(separator: "；"))
         startUpdateTimer()
         resumeLoopsAfterUpdate()
+        controllers.forEach { $0.reconnect() }
         if args.contains("--settings") { openSettings() }
         if args.contains("--show-menu") {   // 测试/截图用：自动弹出菜单
             DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in self?.statusItem.button?.performClick(nil) }
@@ -2483,6 +2975,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         statusItem.behavior = []   // 不允许被拖出菜单栏删掉
         statusItem.isVisible = false
         statusItem.button?.image = NSImage(systemSymbolName: "sparkles", accessibilityDescription: "AI 开机动画")   // 沿用 Claude 版的 ✨
+        statusItem.menu = makeMenu()
+    }
+
+    func makeMenu() -> NSMenu {
         let m = NSMenu(); m.delegate = self
         m.autoenablesItems = false
         // 一级菜单：先选要调哪个应用的动画
@@ -2500,13 +2996,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         checkUpdateItem = NSMenuItem(title: "检查更新…", action: #selector(checkForUpdateNow), keyEquivalent: "")
         checkUpdateItem.target = self; m.addItem(checkUpdateItem)
         m.addItem(.separator())
+        m.addItem(imports.root)
+        m.addItem(imports.removal)
         add("设置窗口…", #selector(openSettings))
         add("打开设置文件夹…", #selector(openConfig))
         add("卸载 AI 开机动画…", #selector(uninstall))
-        statusItem.menu = m
+        return m
     }
 
     func menuWillOpen(_ menu: NSMenu) {
+        imports.refresh()
         for (c, i) in zip(controllers, topItems) {
             c.config = Config.load(c.p); c.refreshMenu()
             i.isHidden = !c.installed   // 装了几个应用就显示几个入口
@@ -2534,7 +3033,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         checkUpdateItem.isEnabled = !updating
         versionItem.title = "版本 \(Updater.installedVersionString ?? "未知")"
         if statusIcon == nil { statusIcon = statusItem.button?.image }
-        if let base = statusIcon { statusItem.button?.image = availableRelease == nil ? base : Updater.badged(base) }
+        if let base = statusIcon {
+            let showDot = autoCheckUpdates && availableRelease != nil
+            statusItem.button?.image = showDot ? Updater.badged(base) : base
+        }
     }
     var updateMenuTitle: String {
         if let p = downloadProgress { return p < 1 ? "正在下载更新… \(Int(p * 100))%" : "正在安装更新…" }
@@ -2649,7 +3151,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @MainActor func installIfConfirmed(_ release: Release, current: String, offerNoMorePrompts: Bool) async {
         notifier.remove(UpdateNotifier.availableID)
         guard askToUpdate(release, current: current, offerNoMorePrompts: offerNoMorePrompts) else {
-            availableRelease = release   // 以后再说：菜单里的「更新到 …」和图标标记留着，想更新时直接点
+            availableRelease = release   // 以后再说：保留菜单里的「更新到 …」，想更新时直接点
             return
         }
         notifier.requestPermission()
@@ -2732,7 +3234,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         return ok
     }
 
-    /// 装好后马上重启，不用问：只重启这个小程序，不影响那四个应用；有背景正在显示的话，重启后直接接回循环背景、不放开屏
+    /// 装好后马上重启，不用问：只重启这个小程序，不影响那五个应用；有背景正在显示的话，重启后直接接回循环背景、不放开屏
     func restartAfterUpdate(_ release: Release) {
         // 循环背景正在显示才接回；开屏正在放时，照那个应用的「保留循环背景」设定决定
         let showingControllers = controllers.filter { c in c.show.map { $0.phase == .revealed || ($0.phase == .intro && c.config.loopBackground) } ?? false }
@@ -2785,13 +3287,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
 
-    /// 彻底卸载：删登录项、小程序、设置、日志，然后退出。四个应用本身从来没被改过，不用还原。
+    func applicationWillTerminate(_ notification: Notification) {
+        controllers.forEach { $0.show?.teardown() }
+    }
+
+    /// 彻底卸载：删登录项、小程序、设置、日志，然后退出。五个应用本身从来没被改过，不用还原。
     @objc func uninstall() {
         if updating { showAlert("正在检查或下载更新", "等它完成后再卸载。"); return }
         NSApp.activate(ignoringOtherApps: true)
         let a = NSAlert()
         a.messageText = "卸载 AI 开机动画？"
-        a.informativeText = "会删除这个小程序、开机自启、设置和日志。Claude、ChatGPT、Antigravity、DeepSeek Harness 本身没有被改过，卸载后就是原装的样子。"
+        a.informativeText = "会删除这个小程序、开机自启、设置、导入的素材副本和日志。你的原文件和五个应用不受影响。"
         a.addButton(withTitle: "卸载"); a.addButton(withTitle: "取消")
         a.buttons[0].hasDestructiveAction = true
         guard a.runModal() == .alertFirstButtonReturn else { return }
@@ -2824,6 +3330,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         openSettings(); return false
     }
 
+    @objc func reconnect(_ n: Notification) {
+        if n.name == NSWorkspace.didActivateApplicationNotification {
+            guard let a = n.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication else { return }
+            controller(for: a.bundleIdentifier)?.reconnect(a)
+        } else {
+            controllers.forEach { $0.reconnect() }
+        }
+    }
+
     @objc func appLaunched(_ n: Notification) {
         guard let a = n.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
               let c = controller(for: a.bundleIdentifier) else { return }
@@ -2833,7 +3348,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @objc func appTerminated(_ n: Notification) {
         guard let a = n.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
               let c = controller(for: a.bundleIdentifier) else { return }
-        c.terminated()
+        c.terminated(a)
     }
 }
 

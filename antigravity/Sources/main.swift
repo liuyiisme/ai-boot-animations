@@ -271,8 +271,7 @@ func findTargetWindow(pid: pid_t, overlayNumber: Int? = nil, ignoredNumbers: Set
 
 /// 原窗口号是否仍然存在（含最小化或在别的桌面；窗口已关或进程已退时返回 false）
 func windowExists(pid: pid_t, number: Int) -> Bool {
-    guard NSRunningApplication(processIdentifier: pid) != nil,
-          let list = CGWindowListCopyWindowInfo([.excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else { return false }
+    guard let list = CGWindowListCopyWindowInfo([.excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else { return false }
     return list.contains {
         ($0[kCGWindowOwnerPID as String] as? Int32) == pid && ($0[kCGWindowNumber as String] as? Int) == number
     }
@@ -434,6 +433,7 @@ final class Show {
     enum Phase { case intro, revealed, ending, done }
 
     let pid: pid_t
+    private let targetApp: NSRunningApplication?
     var config: Config
     let withIntro: Bool
     let onDone: (Show) -> Void
@@ -495,8 +495,10 @@ final class Show {
     var introDoneObserver: Any?
 
     init(pid: pid_t, target: TargetWindow, initiallyOnScreen: Bool = true, config: Config, withIntro: Bool,
-         timeline: Timeline, introURL: URL, onDone: @escaping (Show) -> Void) {
+         timeline: Timeline, introURL: URL, startPaused: Bool = false, onDone: @escaping (Show) -> Void) {
         self.pid = pid; self.config = config; self.withIntro = withIntro; self.onDone = onDone
+        targetApp = NSRunningApplication(processIdentifier: pid)
+        paused = startPaused && !withIntro && !config.staticBackground
         self.timeline = timeline; self.introURL = introURL
         lastTarget = target.number   // 从一开始就粘住这个窗口
         item = AVPlayerItem(asset: timeline.asset)
@@ -526,8 +528,8 @@ final class Show {
                 DispatchQueue.main.async {
                     log("第一帧出画面，用时 \(Int(Date().timeIntervalSince(shownAt) * 1000))ms")
                     guard let self, self.phase != .done, !self.waitingToStart else { return }
+                    if self.paused && !self.isStatic { self.player.pause() }
                     if self.pendingFadeIn && !self.holdingForStill {
-                        if self.paused { self.player.pause() }
                         self.startFadeIn()
                     }
                 }
@@ -703,7 +705,7 @@ final class Show {
             holdingForStill = true   // 直接开背景：不放循环，等最后一帧就绪再淡入
             pendingFadeIn = true
             scheduleFadeInFallback()
-        } else {
+        } else if !paused || !playerView.playerLayer.isReadyForDisplay {
             player.play()
         }
         log(withIntro ? "开始播放开屏动画，Antigravity 窗口 \(target.number) \(target.cocoaFrame)"
@@ -757,7 +759,11 @@ final class Show {
                 sysAnim = true; stableSince = Date()   // 再出现时多半是从 Dock 还原的动画，等停稳再露面
                 hiddenForDialog = false; lastDialogKey = ""; dialogOrderTries = 0; dialogOrderPendingAt = nil   // 目标真正离屏隐藏：对话框状态清掉，回来时重新判断
             }
-            if NSRunningApplication(processIdentifier: pid) == nil { finish(fast: true) }
+            // 唤醒时窗口和应用列表都可能暂时为空。只在确认原进程退出后才结束播放。
+            if targetApp?.isTerminated == true || (kill(pid, 0) == -1 && errno == ESRCH) {
+                log("Antigravity 进程已退出，结束窗口跟随")
+                finish(fast: true)
+            }
             return 0.1   // 最小化期间查窗口列表很便宜，0.1 秒一查，还原时背景能马上回来
         }
         let now = ProcessInfo.processInfo.systemUptime
@@ -1842,6 +1848,35 @@ final class UpdateNotifier: NSObject, UNUserNotificationCenterDelegate {
 
 // MARK: - App
 
+/// 只记录本次 Antigravity 运行中应该保留的背景。常驻程序重启后也不能把手动关掉的背景重新打开。
+struct LoopSession {
+    private let defaults = UserDefaults.standard
+    private let key = "activeLoopSession"
+
+    // 直接启动可执行文件时 AppKit 可能没有 launchDate。进程启动时间还能防止 PID 复用。
+    private func started(_ app: NSRunningApplication) -> Date? {
+        var info = proc_bsdinfo()
+        let size = Int32(MemoryLayout<proc_bsdinfo>.size)
+        guard proc_pidinfo(app.processIdentifier, PROC_PIDTBSDINFO, 0, &info, size) == size else {
+            return app.launchDate
+        }
+        return Date(timeIntervalSince1970: Double(info.pbi_start_tvsec) + Double(info.pbi_start_tvusec) / 1_000_000)
+    }
+
+    func clear() { defaults.removeObject(forKey: key) }
+    func remember(_ app: NSRunningApplication, paused: Bool = false) {
+        guard let date = started(app) else { clear(); return }
+        defaults.set(["pid": Int(app.processIdentifier), "launch": date, "paused": paused], forKey: key)
+    }
+    func pauseState(for app: NSRunningApplication) -> Bool? {
+        guard !app.isTerminated, let date = started(app),
+              let saved = defaults.dictionary(forKey: key),
+              saved["pid"] as? Int == Int(app.processIdentifier),
+              saved["launch"] as? Date == date else { return nil }
+        return saved["paused"] as? Bool
+    }
+}
+
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     var config = Config.load()
     var statusItem: NSStatusItem!
@@ -1863,6 +1898,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     var introVolRow: SliderRow!
     var show: Show?
     var waiting: Timer?
+    let session = LoopSession()
     var settings: SettingsWindow?
     var targetRunning: Bool { !NSRunningApplication.runningApplications(withBundleIdentifier: targetBundleID).isEmpty }
     /// 菜单栏图标只在目标应用开着时出现
@@ -1930,6 +1966,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         NSWorkspace.shared.notificationCenter.addObserver(
             self, selector: #selector(appTerminated(_:)),
             name: NSWorkspace.didTerminateApplicationNotification, object: nil)
+        for name in [NSWorkspace.didActivateApplicationNotification, NSWorkspace.didWakeNotification,
+                     NSWorkspace.screensDidWakeNotification, NSWorkspace.activeSpaceDidChangeNotification] {
+            NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(reconnect(_:)), name: name, object: nil)
+        }
         syncIcon()
         log("常驻启动，版本 \(Updater.installedVersionString ?? "未知")，开屏=\(config.playIntro) 循环背景=\(config.loopBackground) 静态背景=\(config.staticBackground) 自动检查更新=\(config.autoCheckUpdates)")
         startUpdateTimer()
@@ -1941,6 +1981,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             let resumed = startOnCurrentWindow(withIntro: false, exitWhenDone: false)
             log(resumed ? "更新后重新启动：直接接回循环背景" : "更新后重新启动：找不到 Antigravity 窗口，没有接回循环背景")
         }
+        reconnect(nil)
         if CommandLine.arguments.contains("--settings") { openSettings() }
         if CommandLine.arguments.contains("--show-menu") {   // 测试/截图用：自动弹出菜单
             DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in self?.statusItem.button?.performClick(nil) }
@@ -2027,7 +2068,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     func update(_ change: (inout Config) -> Void) {
+        let oldLoop = config.loopBackground, oldStatic = config.staticBackground
         change(&config); config.save(); show?.apply(config)
+        guard oldLoop != config.loopBackground || oldStatic != config.staticBackground else { return }
+        if !config.loopBackground { session.clear() }
+        else if let s = show, s.phase == .intro || s.phase == .revealed,
+                let app = NSRunningApplication(processIdentifier: s.pid) {
+            session.remember(app, paused: s.paused && !config.staticBackground)
+        }
     }
 
     @objc func toggleIntro() { update { $0.playIntro.toggle() }; refreshMenu(); log("开屏动画 → \(config.playIntro)") }
@@ -2035,11 +2083,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @objc func toggleLoop() { update { $0.loopBackground.toggle() }; refreshMenu(); log("循环背景 → \(config.loopBackground)") }
     @objc func previewIntro() { show?.teardown(); _ = startOnCurrentWindow(withIntro: true, exitWhenDone: false) }
     @objc func previewLoop() { show?.teardown(); _ = startOnCurrentWindow(withIntro: false, exitWhenDone: false) }
-    @objc func stopShow() { show?.finish(fast: true) }
-    @objc func toggleLoopNow() {
-        if let s = show, s.phase == .intro || s.phase == .revealed { s.finish(fast: true) } else { previewLoop() }
+    @objc func stopShow() {
+        session.clear()
+        waiting?.invalidate(); waiting = nil
+        show?.finish(fast: true)
     }
-    @objc func togglePause() { guard let s = show else { return }; s.setPaused(!s.paused) }
+    @objc func toggleLoopNow() {
+        if let s = show, s.phase == .intro || s.phase == .revealed { stopShow() } else { previewLoop() }
+    }
+    @objc func togglePause() {
+        guard let s = show, s.phase == .revealed, !s.isStatic, !s.waitingToStart else { return }
+        s.setPaused(!s.paused)
+        if config.loopBackground, let app = NSRunningApplication(processIdentifier: s.pid) {
+            session.remember(app, paused: s.paused)
+        }
+    }
     @objc func openConfig() { NSWorkspace.shared.open(Config.file) }
 
     @objc func toggleAutoCheck() {
@@ -2331,8 +2389,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         guard show == nil,
               let app = NSRunningApplication.runningApplications(withBundleIdentifier: targetBundleID).first,
               let t = findTargetWindow(pid: app.processIdentifier) else { return false }
+        if !exitWhenDone {
+            waiting?.invalidate(); waiting = nil
+            if config.loopBackground { session.remember(app) } else { session.clear() }
+        }
         start(pid: app.processIdentifier, target: t, withIntro: withIntro, exitWhenDone: exitWhenDone)
         return true
+    }
+
+    @objc func reconnect(_ n: Notification?) {
+        guard show == nil, waiting == nil, config.loopBackground else { return }
+        let app: NSRunningApplication?
+        if n?.name == NSWorkspace.didActivateApplicationNotification {
+            app = n?.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
+        } else {
+            app = NSRunningApplication.runningApplications(withBundleIdentifier: targetBundleID).first
+        }
+        guard let app, app.bundleIdentifier == targetBundleID, session.pauseState(for: app) != nil else { return }
+        log("准备接回同一次 Antigravity 运行的背景")
+        waitForWindow(app, withIntro: false, restoring: true)
     }
 
     @objc func appLaunched(_ n: Notification) {
@@ -2341,22 +2416,32 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         syncIcon()
         config = Config.load()
         log("检测到 Antigravity 启动 pid=\(app.processIdentifier)，开屏=\(config.playIntro) 循环背景=\(config.loopBackground)")
-        guard config.playIntro || config.loopBackground else { return }
+        waiting?.invalidate(); waiting = nil
         show?.teardown()
-        let withIntro = config.playIntro
-        // 等主窗口出现，最多 30 秒
+        if config.loopBackground { session.remember(app) } else { session.clear() }
+        guard config.playIntro || config.loopBackground else { return }
+        waitForWindow(app, withIntro: config.playIntro)
+    }
+
+    private func waitForWindow(_ app: NSRunningApplication, withIntro: Bool, restoring: Bool = false) {
+        // 等主窗口出现，最多 30 秒。恢复期间窗口仍不可见时，下次切回再试。
         let pid = app.processIdentifier, deadline = Date().addingTimeInterval(30)
         waiting?.invalidate()
         let t = Timer(timeInterval: 0.1, repeats: true) { [weak self] timer in
             guard let self else { timer.invalidate(); return }
-            if let t = findTargetWindow(pid: pid) {
+            let paused = restoring ? self.session.pauseState(for: app) : false
+            if app.isTerminated || self.show != nil || paused == nil {
                 timer.invalidate()
                 self.waiting = nil
-                self.start(pid: pid, target: t, withIntro: withIntro, exitWhenDone: false)
-            } else if Date() > deadline || app.isTerminated {
+            } else if let t = findTargetWindow(pid: pid) {
                 timer.invalidate()
                 self.waiting = nil
-                log("等不到 Antigravity 主窗口，放弃这次")
+                self.start(pid: pid, target: t, withIntro: withIntro, exitWhenDone: false,
+                           startPaused: paused == true)
+            } else if Date() > deadline {
+                timer.invalidate()
+                self.waiting = nil
+                log("等不到 Antigravity 主窗口，本次停止等待")
             }
         }
         RunLoop.main.add(t, forMode: .common)   // 弹窗开着时也要继续等窗口
@@ -2367,7 +2452,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         guard let app = n.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
               app.bundleIdentifier == targetBundleID else { return }
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in
-            guard let self, !self.targetRunning else { return }
+            guard let self, !self.targetRunning, app.isTerminated else { return }
+            self.session.clear()
             self.waiting?.invalidate()
             self.waiting = nil
             self.show?.teardown()
@@ -2375,7 +2461,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
-    func start(pid: pid_t, target: TargetWindow, withIntro: Bool, exitWhenDone: Bool) {
+    func start(pid: pid_t, target: TargetWindow, withIntro: Bool, exitWhenDone: Bool, startPaused: Bool = false) {
         let t0 = Date()
         let args = CommandLine.arguments
         let testRepeats = args.firstIndex(of: "--repeats").flatMap { i in i + 1 < args.count ? Int(args[i + 1]) : nil }
@@ -2388,7 +2474,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             return
         }
         let initialTarget = fresh ?? target
-        let s = Show(pid: pid, target: initialTarget, initiallyOnScreen: fresh != nil, config: config, withIntro: withIntro, timeline: timeline, introURL: introURL) { [weak self] finished in
+        let s = Show(pid: pid, target: initialTarget, initiallyOnScreen: fresh != nil, config: config, withIntro: withIntro, timeline: timeline, introURL: introURL, startPaused: startPaused) { [weak self] finished in
             if self?.show === finished { self?.show = nil }
             if self?.statusItem != nil { self?.refreshMenu(); self?.syncIcon() }
             if exitWhenDone { DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { exit(0) } }

@@ -420,12 +420,49 @@ enum Store {
                         save: { try persist($0, key: backupKey) }, reload: restart, recolorDock: recolorDock)
     }
 
+    // 新空间有时会直接复制默认空间正在显示的首帧和屏保，但不会复制应用的恢复记录。
+    // 只认同位置的默认空间，核对原始设置时间、配置元数据和全部匹配来源。
+    static func inheritedBackups(_ positions: [String: Plist], _ backups: Plist, kinds: Set<Kind>) -> Plist {
+        var result = Plist()
+        func metadata(_ section: Plist) -> Plist {
+            var value = replacing(section, with: [])
+            value.removeValue(forKey: "LastUse")
+            return value
+        }
+        for (path, section) in positions where backups[path] == nil {
+            let keys = path.components(separatedBy: "/")
+            guard keys.count >= 5, keys[1] == "Spaces", UUID(uuidString: keys[2]) != nil,
+                  let kind = kinds.first(where: { $0.rawValue == keys.last }),
+                  restorablePath(path, kind), singleOwnedChoice(section, kind, inTemplate: true),
+                  let stamp = section["LastSet"] as? Date else { continue }
+            let source = "/Spaces//" + keys.dropFirst(3).joined(separator: "/")
+            let signature = metadata(section) as NSDictionary
+            func matches(_ item: Plist) -> Bool {
+                singleOwnedChoice(item, kind, inTemplate: true) && signature.isEqual(to: metadata(item))
+            }
+            guard let parent = positions[source], matches(parent),
+                  let data = backups[source] as? Data, validBackup(data, kind),
+                  let original = (try? decode(data)) as? Plist, original["LastSet"] as? Date == stamp,
+                  signature.isEqual(to: metadata(original)) else { continue }
+            let conflict = positions.contains { other, value in
+                guard other.hasSuffix("/" + kind.rawValue), backups[other] != nil, matches(value) else { return false }
+                guard let raw = backups[other] as? Data, validBackup(raw, kind),
+                      let prior = (try? decode(raw)) as? Plist else { return true }
+                return !sameSection(original, prior)
+            }
+            if !conflict { result[path] = data }
+        }
+        return result
+    }
+
     static func updateIndex(_ actions: [Kind: Action], uninstalling: Bool, before: Data, at url: URL,
                             backups: Plist, save: (Plist) throws -> Void, reload: (String) throws -> Void,
                             recolorDock: Bool = true) throws {
         var records = backups
         guard var root = (try? decode(before)) as? Plist else { throw Problem(unsupported) }
         let positions = try entries(root)
+        let inherited = inheritedBackups(positions, backups, kinds: Set(actions.keys))
+        records.merge(inherited) { current, _ in current }
         var expected = [String: (choices: Choices, kind: Kind)](), resolved = Set<String>(), failures = [String]()
         var changed = Set<Kind>(), needsSource = [String: Kind](), recolor = false
         // recolor：底图在「用户原图」和「本应用首帧」之间换了，才需要重启 Dock 刷新菜单栏配色。
@@ -469,7 +506,7 @@ enum Store {
                                   let original = try? decode(data),
                                   let oldChoices = (original as? Choices) ?? (original as? Plist).flatMap(choices),
                                   sameChoices(oldChoices, choices(section)!),
-                                  (original as? Plist).map { sameSection($0, section) } != false else {
+                                  (original as? Plist).map({ sameSection($0, section) }) != false else {
                                 failures.append("\(path) 已变化，保留现场与备份"); continue
                             }
                             if original is Choices { records[path] = try encode(section) }
@@ -498,6 +535,10 @@ enum Store {
                 stage(replacing(section, with: list), at: path, replacing: section, kind: kind)
                 if positions[path] != nil, records[path] != nil { resolved.insert(path) }
             }
+        }
+        if changed.isEmpty && !inherited.isEmpty {
+            guard try Data(contentsOf: url) == before else { throw Problem("系统设置已变化，已中止写入") }
+            try save(records)
         }
         if !changed.isEmpty {
             let out = try encode(root)
@@ -697,7 +738,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         let menu = NSMenu()
         menu.autoenablesItems = false
-        notice.isEnabled = false
+        notice.target = self
+        notice.action = #selector(showNotice)
         menu.addItem(notice)
         enableItem = NSMenuItem(title: "启用壁纸", action: #selector(toggleEnabled), keyEquivalent: "")
         pauseItem = NSMenuItem(title: "暂停", action: #selector(togglePause), keyEquivalent: "")
@@ -942,6 +984,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         setSaverVideo(a)
     }
 
+    @objc private func showNotice() {
+        guard let detail = notice.toolTip, !detail.isEmpty else { return }
+        let alert = NSAlert()
+        alert.messageText = "壁纸与屏保提示"
+        alert.informativeText = detail.replacingOccurrences(of: "；", with: "\n")
+        alert.runModal()
+    }
+
     func menuWillOpen(_ menu: NSMenu) {
         var warning = [desktopError, saverError, videoError].compactMap { $0 }.joined(separator: "；")
         do {
@@ -957,7 +1007,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         syncParents()
         notice.isHidden = warning.isEmpty
-        notice.title = warning.contains(Store.unsupported) ? Store.unsupported : String(warning.prefix(80))
+        // 位置路径可能包含多个桌面 UUID，完整信息留在提示和详情中。
+        notice.title = warning.contains("缺少可恢复的备份") ? "部分桌面缺少备份…" : "查看壁纸与屏保提示…"
         notice.toolTip = warning
     }
 
